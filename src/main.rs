@@ -6,15 +6,18 @@ use bevy::{
     prelude::*,
     text::LineHeight,
     ui::FocusPolicy,
-    window::{PrimaryWindow, WindowResizeConstraints, WindowResolution},
+    window::{PrimaryWindow, RequestRedraw, WindowResizeConstraints, WindowResolution},
     winit::{UpdateMode, WinitSettings},
 };
+#[cfg(test)]
+use mrzavec::command::Direction;
 use mrzavec::help::{
-    COMMANDS_LABEL, CONTEXT_OPTIONS_LABEL, CommandCategory, DockImportance, HELP_ENTRIES, HelpEntry,
+    ACTIONS_LABEL, ActionImportance, COMMANDS_LABEL, CommandCategory, HELP_ENTRIES, HelpEntry,
+    TRAVEL_ACTION_LABEL,
 };
 use mrzavec::{
     DISPLAY_HEIGHT, DISPLAY_WIDTH, DUNGEON_FIRST_ROW, EVENT_ROWS, Game, STATUS_ROW,
-    command::{Command, Direction, WizardCommand, parse},
+    command::{Command, WizardCommand, parse},
     item::{
         ARMOR_NAMES, ARMOR_WEIGHTS, ItemKind, POTION_NAMES, POTION_WEIGHTS, RING_NAMES,
         RING_WEIGHTS, SCROLL_NAMES, SCROLL_WEIGHTS, STICK_NAMES, STICK_WEIGHTS, WEAPON_NAMES,
@@ -40,14 +43,13 @@ use std::{
 const CELL_W: f32 = 12.0;
 const CELL_H: f32 = 24.0;
 const FONT_SIZE: f32 = 20.0;
-const DOCK_BUTTON_HEIGHT: f32 = 48.0;
-const DOCK_NAVIGATION_HEIGHT: f32 = 44.0;
-const DOCK_HEADER_HEIGHT: f32 = 32.0;
-const DOCK_GAP: f32 = 4.0;
-const DOCK_MIN_BUTTON_WIDTH: f32 = 72.0;
-const DOCK_MAX_PROMPT_COLUMNS: usize = 5;
-const PALETTE_PAGE_SIZE: usize = 4;
-const PROMPT_CHOICE_PAGE_SIZE: usize = 6;
+const ACTION_BUTTON_HEIGHT: f32 = 48.0;
+const ACTION_NAVIGATION_HEIGHT: f32 = 44.0;
+const ACTION_HEADER_HEIGHT: f32 = 32.0;
+const ACTION_GAP: f32 = 4.0;
+const ACTION_PANEL_BORDER_WIDTH: f32 = 1.0;
+const ACTION_MIN_COLUMN_WIDTH: f32 = 180.0;
+const ACTION_MAX_HEIGHT_FRACTION: f32 = 0.5;
 const MODAL_MORE_ROW: usize = DISPLAY_HEIGHT - 1;
 const MODAL_PAGE_ROWS: usize = MODAL_MORE_ROW;
 const MOVEMENT_REPEAT_DELAY: Duration = Duration::from_millis(300);
@@ -64,14 +66,14 @@ const MOVEMENT_KEYS: [(KeyCode, char); 8] = [
     (KeyCode::KeyN, 'n'),
 ];
 const GLYPH_COLOR: Color = Color::srgb(0.82, 0.82, 0.78);
-const DOCK_BACKGROUND_COLOR: Color = Color::BLACK;
-const DOCK_BUTTON_COLOR: Color = Color::BLACK;
-const DOCK_BUTTON_HOVERED_COLOR: Color = Color::srgb(0.16, 0.16, 0.15);
-const DOCK_BUTTON_PRESSED_COLOR: Color = GLYPH_COLOR;
-const DOCK_BORDER_COLOR: Color = Color::srgb(0.48, 0.48, 0.45);
-const DOCK_DIVIDER_COLOR: Color = Color::srgb(0.24, 0.24, 0.22);
-const DOCK_DISABLED_COLOR: Color = Color::srgb(0.36, 0.36, 0.34);
-const DOCK_DISABLED_BORDER_COLOR: Color = Color::srgb(0.22, 0.22, 0.21);
+const ACTION_BACKGROUND_COLOR: Color = Color::BLACK;
+const ACTION_BUTTON_COLOR: Color = Color::BLACK;
+const ACTION_BUTTON_HOVERED_COLOR: Color = Color::srgb(0.16, 0.16, 0.15);
+const ACTION_BUTTON_PRESSED_COLOR: Color = GLYPH_COLOR;
+const ACTION_BORDER_COLOR: Color = Color::srgb(0.48, 0.48, 0.45);
+const ACTION_DIVIDER_COLOR: Color = Color::srgb(0.24, 0.24, 0.22);
+const ACTION_DISABLED_COLOR: Color = Color::srgb(0.36, 0.36, 0.34);
+const ACTION_DISABLED_BORDER_COLOR: Color = Color::srgb(0.22, 0.22, 0.21);
 const ROGUE_RELEASE: &str = "2026-07-17";
 
 fn held_repeat_keys() -> impl Iterator<Item = (KeyCode, char)> {
@@ -268,9 +270,9 @@ struct TerminalViewport;
 #[derive(Component)]
 struct TerminalGrid;
 #[derive(Component)]
-struct DockRoot;
+struct ActionOverlay;
 #[derive(Component)]
-struct PaletteOverlay;
+struct SelectedCellHighlight;
 
 type LayoutNodeQuery<'w, 's> = Query<
     'w,
@@ -279,95 +281,132 @@ type LayoutNodeQuery<'w, 's> = Query<
         &'static mut Node,
         Option<&'static TerminalViewport>,
         Option<&'static TerminalGrid>,
-        Option<&'static DockRoot>,
     ),
 >;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DockAction {
+enum ActionContext {
+    Player,
+    Tile { target: Pos, displayed_glyph: char },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TouchAction {
     Command(char),
-    OpenPalette,
-    OpenContextActions,
+    TravelTo(Pos),
+    Directional { command: char, target: Pos },
+    IdentifyDisplayedGlyph { target: Pos, glyph: char },
+    OpenAllCommands,
     OpenCategory(CommandCategory),
     PreviousPage,
     NextPage,
     PreviousPromptPage,
     NextPromptPage,
     OptionRow(usize),
-    BackToCategories,
-    ClosePalette,
+    Back,
+    Close,
     Disabled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DockButtonLayout {
-    Compact,
-    FullWidth,
+enum ActionButtonLayout {
+    Content,
     Navigation,
-    Spacer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DockButtonTone {
+enum ActionTone {
     Normal,
     Urgent,
     Disabled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DockButtonSpec {
-    action: DockAction,
+struct ActionSpec {
+    action: TouchAction,
     label: String,
-    layout: DockButtonLayout,
-    tone: DockButtonTone,
+    layout: ActionButtonLayout,
+    tone: ActionTone,
+    priority: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RankedDockCommand {
+struct RankedActionCommand {
     command: char,
-    importance: DockImportance,
+    importance: ActionImportance,
     priority: u8,
     declaration_order: usize,
 }
 
 #[derive(Component)]
-struct DockButton {
-    action: DockAction,
-    tone: DockButtonTone,
+struct ActionButton {
+    action: TouchAction,
+    tone: ActionTone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum DockMode {
+enum ActionMenuMode {
     #[default]
-    Gameplay,
-    ContextActions {
+    Closed,
+    Context {
+        context: ActionContext,
         page: usize,
     },
-    Categories {
+    CommandCategories {
+        context: ActionContext,
         page: usize,
     },
-    Category {
+    CommandCategory {
+        context: ActionContext,
         category: CommandCategory,
         page: usize,
     },
 }
 
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
-struct DockUi {
-    mode: DockMode,
+struct ActionUi {
+    mode: ActionMenuMode,
+    context_depth: Option<u32>,
     prompt_pending: Option<Pending>,
     prompt_page: usize,
 }
 
-impl Default for DockUi {
+impl Default for ActionUi {
     fn default() -> Self {
         Self {
-            mode: DockMode::Gameplay,
+            mode: ActionMenuMode::Closed,
+            context_depth: None,
             prompt_pending: None,
             prompt_page: 0,
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredPhase {
+    CommandInjected,
+    WaitingForAnswer,
+    AnswerInjected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredAnswer {
+    Direction(char),
+    DisplayedGlyph(char),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredTarget {
+    command: char,
+    origin: Pos,
+    depth: u32,
+    target: Pos,
+    answer: DeferredAnswer,
+    phase: DeferredPhase,
+}
+
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct DeferredTargetInput(Option<DeferredTarget>);
 
 #[derive(Resource, Debug)]
 struct TerminalBuffer {
@@ -391,7 +430,6 @@ struct TerminalLayout {
     scale: f32,
     logical_size: Vec2,
     rendered_size: Vec2,
-    dock_height: f32,
 }
 
 impl Default for TerminalLayout {
@@ -405,50 +443,29 @@ impl Default for TerminalLayout {
             scale: 1.0,
             logical_size,
             rendered_size: logical_size,
-            dock_height: dock_height(1),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct DockLayout {
-    rail_left: f32,
-    rail_width: f32,
-    rows: usize,
-    columns: usize,
-    button_width: f32,
-    height: f32,
-}
-
-impl Default for DockLayout {
-    fn default() -> Self {
-        let terminal = TerminalLayout::default();
-        Self {
-            rail_left: terminal.origin.x,
-            rail_width: terminal.rendered_size.x,
-            rows: 1,
-            columns: 4,
-            button_width: (terminal.rendered_size.x - DOCK_GAP * 5.0) / 4.0,
-            height: dock_height(1),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct DockOverlayLayout {
+struct ActionSheetLayout {
     heading: String,
+    left: f32,
+    top: f32,
+    width: f32,
     height: f32,
-    content: Vec<DockButtonSpec>,
-    navigation: Vec<DockButtonSpec>,
+    columns: usize,
+    button_width: f32,
+    content: Vec<ActionSpec>,
+    navigation: Vec<ActionSpec>,
+    selected_cell: Option<PointerCell>,
 }
 
 #[derive(Resource, Debug, Clone, PartialEq, Default)]
 struct ScreenLayout {
     viewport_size: Vec2,
     terminal: TerminalLayout,
-    dock: DockLayout,
-    base_specs: Vec<DockButtonSpec>,
-    overlay: Option<DockOverlayLayout>,
+    action_sheet: Option<ActionSheetLayout>,
 }
 
 #[cfg(test)]
@@ -456,26 +473,26 @@ struct ScreenLayout {
 struct LayoutCalculationSamples(usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DockPointer {
+enum ActionPointer {
     Mouse,
     Touch(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ArmedDockButton {
+struct ArmedActionButton {
     entity: Entity,
-    action: DockAction,
-    pointer: DockPointer,
+    action: TouchAction,
+    pointer: ActionPointer,
     canceled: bool,
 }
 
 #[derive(Resource, Debug, Default)]
-struct DockPress {
-    armed: Option<ArmedDockButton>,
+struct ActionPress {
+    armed: Option<ArmedActionButton>,
 }
 
-impl DockPress {
-    fn try_arm(&mut self, button: ArmedDockButton) -> bool {
+impl ActionPress {
+    fn try_arm(&mut self, button: ArmedActionButton) -> bool {
         if self.armed.is_some() {
             return false;
         }
@@ -485,19 +502,29 @@ impl DockPress {
 }
 
 #[derive(SystemParam)]
-struct DockPointerInput<'w, 's> {
+struct ActionPointerInput<'w, 's> {
     mouse_buttons: Res<'w, ButtonInput<MouseButton>>,
     touches: Res<'w, Touches>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
 }
 
-type DockButtonQuery<'w, 's> = Query<
+#[derive(SystemParam)]
+struct ActionInputState<'w> {
+    press: ResMut<'w, ActionPress>,
+    action_ui: ResMut<'w, ActionUi>,
+    injected: ResMut<'w, InjectedInput>,
+    deferred: ResMut<'w, DeferredTargetInput>,
+    screen: Res<'w, ScreenLayout>,
+    game: ResMut<'w, State>,
+}
+
+type ActionButtonQuery<'w, 's> = Query<
     'w,
     's,
     (
         Entity,
         &'static Interaction,
-        &'static DockButton,
+        &'static ActionButton,
         &'static ComputedNode,
         &'static UiGlobalTransform,
         &'static mut BackgroundColor,
@@ -892,16 +919,17 @@ fn main() {
         Update,
         (
             handle_termination_signal,
+            action_input,
             pointer_input,
-            dock_input,
             keyboard,
+            advance_deferred_input,
             advance_pointer_travel,
             sync_performance_winit_settings,
             finalize_end,
             prepare_messages,
             update_screen_layout,
             layout_terminal,
-            sync_dock,
+            sync_action_sheet,
             render,
         )
             .chain(),
@@ -932,16 +960,17 @@ fn main() {
         .add_systems(
             Update,
             (
+                action_input,
                 pointer_input,
-                dock_input,
                 keyboard,
+                advance_deferred_input,
                 advance_pointer_travel,
                 sync_performance_winit_settings,
                 finalize_end,
                 prepare_messages,
                 update_screen_layout,
                 layout_terminal,
-                sync_dock,
+                sync_action_sheet,
                 render,
             )
                 .chain(),
@@ -995,8 +1024,9 @@ fn game_app(game: Game, wizard_prompt: bool) -> App {
         .insert_resource(MovementRepeat::default())
         .insert_resource(PointerTravelCadence::default())
         .insert_resource(InjectedInput::default())
-        .insert_resource(DockUi::default())
-        .insert_resource(DockPress::default())
+        .insert_resource(DeferredTargetInput::default())
+        .insert_resource(ActionUi::default())
+        .insert_resource(ActionPress::default())
         .insert_resource(ScreenLayout::default())
         .insert_resource(TerminalBuffer::default())
         .insert_resource(State {
@@ -1340,18 +1370,6 @@ fn setup(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
                         }
                     });
             });
-            root.spawn((
-                DockRoot,
-                Node {
-                    width: percent(100),
-                    height: px(dock_height(1)),
-                    flex_shrink: 0.0,
-                    border: UiRect::top(px(1)),
-                    ..default()
-                },
-                BackgroundColor(DOCK_BACKGROUND_COLOR),
-                BorderColor::all(DOCK_DIVIDER_COLOR),
-            ));
         });
 }
 
@@ -1361,12 +1379,16 @@ fn help_entry(command: char) -> Option<&'static HelpEntry> {
         .find(|entry| entry.command == command && entry.print)
 }
 
-fn command_dock_label(command: char) -> String {
-    let label = help_entry(command)
-        .and_then(|entry| entry.dock_label)
-        .map(speak)
-        .unwrap_or_else(|| control_label(command));
-    format!("{} {label}", control_label(command))
+fn command_action_label(command: char) -> String {
+    help_entry(command)
+        .map(|entry| {
+            let label = entry
+                .action_label
+                .map(speak)
+                .unwrap_or_else(|| speak(entry.description));
+            format!("{} {label}", control_label(command))
+        })
+        .unwrap_or_else(|| modal_command_label(command))
 }
 
 fn command_palette_label(entry: &HelpEntry) -> String {
@@ -1383,25 +1405,25 @@ fn pack_has_selection(game: &Game, pending: Pending) -> bool {
         .any(|item| item.in_pack && item_matches_selection(game, pending, item.kind))
 }
 
-fn ranked_dock_command(command: char) -> Option<RankedDockCommand> {
+fn ranked_action_command(command: char) -> Option<RankedActionCommand> {
     HELP_ENTRIES
         .iter()
         .enumerate()
         .find(|(_, entry)| entry.command == command && entry.print)
         .and_then(|(declaration_order, entry)| {
-            Some(RankedDockCommand {
+            Some(RankedActionCommand {
                 command,
-                importance: entry.dock_importance?,
-                priority: entry.dock_priority?,
+                importance: entry.action_importance?,
+                priority: entry.action_priority?,
                 declaration_order,
             })
         })
 }
 
-fn rank_dock_commands(commands: impl IntoIterator<Item = char>) -> Vec<RankedDockCommand> {
+fn rank_action_commands(commands: impl IntoIterator<Item = char>) -> Vec<RankedActionCommand> {
     let mut ranked: Vec<_> = commands
         .into_iter()
-        .filter_map(ranked_dock_command)
+        .filter_map(ranked_action_command)
         .collect();
     ranked.sort_by_key(|command| {
         (
@@ -1456,7 +1478,7 @@ fn contextual_commands(state: &State) -> Vec<char> {
     if state.game.player.rings.iter().any(Option::is_some) {
         contextual.push('R');
     }
-    rank_dock_commands(contextual)
+    rank_action_commands(contextual)
         .into_iter()
         .map(|command| command.command)
         .collect()
@@ -1466,22 +1488,13 @@ fn player_has_inventory(state: &State) -> bool {
     state.game.player.inventory.iter().any(|item| item.in_pack)
 }
 
-fn ranked_gameplay_commands(state: &State) -> Vec<RankedDockCommand> {
-    let mut commands = contextual_commands(state);
-    if commands.is_empty() && player_has_inventory(state) {
-        commands.push('i');
-    }
-    commands.extend(['s', '.']);
-    rank_dock_commands(commands)
-}
-
-fn dock_command_tone(command: char) -> DockButtonTone {
-    if ranked_dock_command(command)
-        .is_some_and(|command| command.importance == DockImportance::Urgent)
+fn action_tone(command: char) -> ActionTone {
+    if ranked_action_command(command)
+        .is_some_and(|command| command.importance == ActionImportance::Urgent)
     {
-        DockButtonTone::Urgent
+        ActionTone::Urgent
     } else {
-        DockButtonTone::Normal
+        ActionTone::Normal
     }
 }
 
@@ -1489,113 +1502,204 @@ fn commands_heading() -> String {
     speak("⟨n:komanda:nom:pl:U⟩")
 }
 
-fn context_options_heading() -> String {
-    speak(CONTEXT_OPTIONS_LABEL)
-}
-
-fn context_options_count_label(count: usize) -> String {
-    format!("{} · {count}", context_options_heading())
-}
-
-fn dock_spec(
-    action: DockAction,
+fn action_spec(
+    action: TouchAction,
     label: impl Into<String>,
-    layout: DockButtonLayout,
-    tone: DockButtonTone,
-) -> DockButtonSpec {
-    DockButtonSpec {
+    layout: ActionButtonLayout,
+    tone: ActionTone,
+    priority: u8,
+) -> ActionSpec {
+    ActionSpec {
         action,
         label: label.into(),
         layout,
         tone,
+        priority,
     }
 }
 
-fn command_spec(command: char, layout: DockButtonLayout, tone: DockButtonTone) -> DockButtonSpec {
-    let label = if layout == DockButtonLayout::Compact {
-        command_dock_label(command)
-    } else {
-        help_entry(command)
-            .map(command_palette_label)
-            .unwrap_or_else(|| modal_command_label(command))
-    };
-    dock_spec(DockAction::Command(command), label, layout, tone)
-}
-
-fn spacer_spec() -> DockButtonSpec {
-    dock_spec(
-        DockAction::Disabled,
-        "",
-        DockButtonLayout::Spacer,
-        DockButtonTone::Disabled,
+fn command_action_spec(command: char) -> ActionSpec {
+    action_spec(
+        TouchAction::Command(command),
+        command_action_label(command),
+        ActionButtonLayout::Content,
+        action_tone(command),
+        ranked_action_command(command).map_or(0, |ranked| ranked.priority),
     )
 }
 
-fn rail_capacity(rail_width: f32, minimum_button_width: f32) -> usize {
-    (((rail_width - DOCK_GAP).max(0.0) / (minimum_button_width + DOCK_GAP)).floor() as usize).max(1)
+fn navigation_spec(action: TouchAction, label: impl Into<String>, enabled: bool) -> ActionSpec {
+    action_spec(
+        if enabled {
+            action
+        } else {
+            TouchAction::Disabled
+        },
+        label,
+        ActionButtonLayout::Navigation,
+        if enabled {
+            ActionTone::Normal
+        } else {
+            ActionTone::Disabled
+        },
+        0,
+    )
 }
 
-fn gameplay_columns(rail_width: f32) -> usize {
-    rail_capacity(rail_width, DOCK_MIN_BUTTON_WIDTH).max(2)
-}
-
-fn visible_gameplay_command_count(command_count: usize, rail_width: f32) -> usize {
-    command_count.min(gameplay_columns(rail_width).saturating_sub(2))
-}
-
-fn gameplay_dock_specs(state: &State, rail_width: f32) -> Vec<DockButtonSpec> {
-    let commands = ranked_gameplay_commands(state);
-    let columns = gameplay_columns(rail_width);
-    let direct_capacity = columns.saturating_sub(2);
-    let visible = visible_gameplay_command_count(commands.len(), rail_width);
-    let mut specs: Vec<DockButtonSpec> = commands
-        .iter()
-        .take(visible)
-        .map(|command| {
-            command_spec(
-                command.command,
-                DockButtonLayout::Compact,
-                dock_command_tone(command.command),
-            )
-        })
-        .collect();
-    specs.resize_with(direct_capacity, spacer_spec);
-    let hidden_count = commands.len() - visible;
-    if hidden_count > 0 {
-        specs.push(dock_spec(
-            DockAction::OpenContextActions,
-            context_options_count_label(hidden_count),
-            DockButtonLayout::Compact,
-            DockButtonTone::Normal,
-        ));
-    } else {
-        specs.push(dock_spec(
-            DockAction::Disabled,
-            context_options_heading(),
-            DockButtonLayout::Compact,
-            DockButtonTone::Disabled,
-        ));
+fn player_actions(state: &State) -> Vec<ActionSpec> {
+    let mut commands = contextual_commands(state);
+    if pack_has_selection(&state.game, Pending::Drop) {
+        commands.push('d');
     }
-    specs.push(dock_spec(
-        DockAction::OpenPalette,
-        speak(COMMANDS_LABEL),
-        DockButtonLayout::Compact,
-        DockButtonTone::Normal,
-    ));
-    specs
-}
-
-fn context_overlay_commands(state: &State, rail_width: f32) -> Vec<char> {
-    let commands = ranked_gameplay_commands(state);
-    let visible = visible_gameplay_command_count(commands.len(), rail_width);
-    commands
+    if pack_has_selection(&state.game, Pending::CallSelect) {
+        commands.push('c');
+    }
+    if player_has_inventory(state) {
+        commands.push('i');
+    }
+    commands.extend(['s', '.', ')', ']', '=', '@']);
+    rank_action_commands(commands)
         .into_iter()
-        .skip(visible)
-        .map(|command| command.command)
+        .map(|ranked| command_action_spec(ranked.command))
         .collect()
 }
 
-fn modal_dock_commands(state: &State) -> Vec<char> {
+fn adjacent(origin: Pos, target: Pos) -> bool {
+    let dx = target.x.abs_diff(origin.x);
+    let dy = target.y.abs_diff(origin.y);
+    (dx != 0 || dy != 0) && dx <= 1 && dy <= 1
+}
+
+fn direction_text(origin: Pos, target: Pos) -> Option<(char, String)> {
+    let dx = (target.x as isize - origin.x as isize).signum();
+    let dy = (target.y as isize - origin.y as isize).signum();
+    let command = match (dx, dy) {
+        (-1, -1) => 'y',
+        (0, -1) => 'k',
+        (1, -1) => 'u',
+        (-1, 0) => 'h',
+        (1, 0) => 'l',
+        (-1, 1) => 'b',
+        (0, 1) => 'j',
+        (1, 1) => 'n',
+        _ => return None,
+    };
+    let label = help_entry(command)
+        .map(|entry| speak(entry.description))
+        .unwrap_or_else(|| control_label(command));
+    Some((command, label))
+}
+
+fn directional_action_label(command: char, origin: Pos, target: Pos) -> String {
+    let Some((_, direction)) = direction_text(origin, target) else {
+        return command_action_label(command);
+    };
+    help_entry(command)
+        .map(|entry| {
+            let base = entry
+                .action_label
+                .map(speak)
+                .unwrap_or_else(|| speak(entry.description));
+            format!(
+                "{} {}",
+                control_label(command),
+                base.replace("<dir>", direction.trim())
+            )
+        })
+        .unwrap_or_else(|| format!("{} {direction}", control_label(command)))
+}
+
+fn tile_actions(state: &State, target: Pos, displayed_glyph: char) -> Vec<ActionSpec> {
+    let view = state.game.pointer_tile_view(target);
+    if !view.in_bounds {
+        return Vec::new();
+    }
+    let origin = state.game.player.pos;
+    let is_adjacent = adjacent(origin, target);
+    let mut specs = Vec::new();
+    if is_adjacent && view.visible_monster {
+        for command in ['f', 'F'] {
+            specs.push(action_spec(
+                TouchAction::Directional { command, target },
+                directional_action_label(command, origin, target),
+                ActionButtonLayout::Content,
+                ActionTone::Urgent,
+                ranked_action_command(command).map_or(0, |ranked| ranked.priority),
+            ));
+        }
+    }
+    if !view.visible_monster && state.game.can_travel_to(target) {
+        specs.push(action_spec(
+            TouchAction::TravelTo(target),
+            speak(TRAVEL_ACTION_LABEL),
+            ActionButtonLayout::Content,
+            ActionTone::Normal,
+            95,
+        ));
+    }
+    if is_adjacent && view.known_passable && !view.visible_monster {
+        specs.push(action_spec(
+            TouchAction::Directional {
+                command: 'm',
+                target,
+            },
+            directional_action_label('m', origin, target),
+            ActionButtonLayout::Content,
+            ActionTone::Normal,
+            ranked_action_command('m').map_or(0, |ranked| ranked.priority),
+        ));
+    }
+    if pack_has_selection(&state.game, Pending::ThrowSelect) {
+        specs.push(action_spec(
+            TouchAction::Directional {
+                command: 't',
+                target,
+            },
+            directional_action_label('t', origin, target),
+            ActionButtonLayout::Content,
+            ActionTone::Normal,
+            ranked_action_command('t').map_or(0, |ranked| ranked.priority),
+        ));
+    }
+    if pack_has_selection(&state.game, Pending::ZapSelect) {
+        specs.push(action_spec(
+            TouchAction::Directional {
+                command: 'z',
+                target,
+            },
+            directional_action_label('z', origin, target),
+            ActionButtonLayout::Content,
+            ActionTone::Normal,
+            ranked_action_command('z').map_or(0, |ranked| ranked.priority),
+        ));
+    }
+    if is_adjacent {
+        specs.push(action_spec(
+            TouchAction::Directional {
+                command: '^',
+                target,
+            },
+            directional_action_label('^', origin, target),
+            ActionButtonLayout::Content,
+            ActionTone::Normal,
+            ranked_action_command('^').map_or(0, |ranked| ranked.priority),
+        ));
+    }
+    specs.push(action_spec(
+        TouchAction::IdentifyDisplayedGlyph {
+            target,
+            glyph: displayed_glyph,
+        },
+        command_action_label('/'),
+        ActionButtonLayout::Content,
+        ActionTone::Normal,
+        ranked_action_command('/').map_or(0, |ranked| ranked.priority),
+    ));
+    specs.sort_by_key(|spec| std::cmp::Reverse(spec.priority));
+    specs
+}
+
+fn modal_action_commands(state: &State) -> Vec<char> {
     if state.game.end != mrzavec::game::EndState::Playing {
         return vec!['\u{1b}'];
     }
@@ -1649,29 +1753,19 @@ fn modal_command_label(command: char) -> String {
     }
 }
 
-fn modal_dock_specs(state: &State) -> Vec<DockButtonSpec> {
-    modal_dock_commands(state)
+fn modal_action_specs(state: &State) -> Vec<ActionSpec> {
+    modal_action_commands(state)
         .into_iter()
         .map(|command| {
-            dock_spec(
-                DockAction::Command(command),
+            action_spec(
+                TouchAction::Command(command),
                 modal_command_label(command),
-                DockButtonLayout::Compact,
-                DockButtonTone::Normal,
+                ActionButtonLayout::Content,
+                ActionTone::Normal,
+                0,
             )
         })
         .collect()
-}
-
-fn base_dock_specs(state: &State, rail_width: f32) -> Vec<DockButtonSpec> {
-    if state.pending.is_some()
-        || state.modal.is_some()
-        || state.game.end != mrzavec::game::EndState::Playing
-    {
-        modal_dock_specs(state)
-    } else {
-        gameplay_dock_specs(state, rail_width)
-    }
 }
 
 fn prompt_choice_pending(state: &State) -> Option<Pending> {
@@ -1682,7 +1776,7 @@ fn prompt_choice_pending(state: &State) -> Option<Pending> {
     })
 }
 
-fn item_choice_specs(state: &State, pending: Pending) -> Vec<DockButtonSpec> {
+fn item_choice_specs(state: &State, pending: Pending) -> Vec<ActionSpec> {
     state
         .game
         .player
@@ -1696,17 +1790,18 @@ fn item_choice_specs(state: &State, pending: Pending) -> Vec<DockButtonSpec> {
         })
         .map(|(index, item)| {
             let letter = item.pack_letter.unwrap_or((b'a' + index as u8) as char);
-            dock_spec(
-                DockAction::Command(letter),
+            action_spec(
+                TouchAction::Command(letter),
                 format!("{letter}) {}", state.game.inventory_name(item, false)),
-                DockButtonLayout::FullWidth,
-                DockButtonTone::Normal,
+                ActionButtonLayout::Content,
+                ActionTone::Normal,
+                0,
             )
         })
         .collect()
 }
 
-fn prompt_choice_specs(state: &State) -> Option<(String, Vec<DockButtonSpec>)> {
+fn prompt_choice_specs(state: &State) -> Option<(String, Vec<ActionSpec>)> {
     let pending = prompt_choice_pending(state)?;
     match pending {
         Pending::PickyInventory => {
@@ -1722,11 +1817,12 @@ fn prompt_choice_specs(state: &State) -> Option<(String, Vec<DockButtonSpec>)> {
                     .take(OPTION_COUNT)
                     .enumerate()
                     .map(|(index, label)| {
-                        dock_spec(
-                            DockAction::OptionRow(index),
+                        action_spec(
+                            TouchAction::OptionRow(index),
                             label,
-                            DockButtonLayout::FullWidth,
-                            DockButtonTone::Normal,
+                            ActionButtonLayout::Content,
+                            ActionTone::Normal,
+                            0,
                         )
                     })
                     .collect(),
@@ -1740,385 +1836,428 @@ fn prompt_choice_specs(state: &State) -> Option<(String, Vec<DockButtonSpec>)> {
     }
 }
 
-fn palette_content_specs(state: &State, mode: DockMode, rail_width: f32) -> Vec<DockButtonSpec> {
+fn context_actions(state: &State, context: ActionContext) -> Vec<ActionSpec> {
+    match context {
+        ActionContext::Player => player_actions(state),
+        ActionContext::Tile {
+            target,
+            displayed_glyph,
+        } => tile_actions(state, target, displayed_glyph),
+    }
+}
+
+fn action_menu_specs(state: &State, mode: ActionMenuMode) -> Vec<ActionSpec> {
     match mode {
-        DockMode::Gameplay => Vec::new(),
-        DockMode::ContextActions { page } => context_overlay_commands(state, rail_width)
+        ActionMenuMode::Closed => Vec::new(),
+        ActionMenuMode::Context { context, .. } => context_actions(state, context),
+        ActionMenuMode::CommandCategories { .. } => CommandCategory::ALL
             .into_iter()
-            .skip(page * PALETTE_PAGE_SIZE)
-            .take(PALETTE_PAGE_SIZE)
-            .map(|command| {
-                command_spec(
-                    command,
-                    DockButtonLayout::FullWidth,
-                    dock_command_tone(command),
-                )
-            })
-            .collect(),
-        DockMode::Categories { page } => CommandCategory::ALL
-            .into_iter()
-            .skip(page * PALETTE_PAGE_SIZE)
-            .take(PALETTE_PAGE_SIZE)
             .map(|category| {
-                dock_spec(
-                    DockAction::OpenCategory(category),
+                action_spec(
+                    TouchAction::OpenCategory(category),
                     speak(category.label()),
-                    DockButtonLayout::FullWidth,
-                    DockButtonTone::Normal,
+                    ActionButtonLayout::Content,
+                    ActionTone::Normal,
+                    0,
                 )
             })
             .collect(),
-        DockMode::Category { category, page } => {
-            let entries: Vec<&HelpEntry> = HELP_ENTRIES
-                .iter()
-                .filter(|entry| entry.print && entry.command != '\0' && entry.category == category)
-                .collect();
-            let page_count = entries.len().div_ceil(PALETTE_PAGE_SIZE).max(1);
-            let page = page.min(page_count - 1);
-            entries
-                .into_iter()
-                .skip(page * PALETTE_PAGE_SIZE)
-                .take(PALETTE_PAGE_SIZE)
-                .map(|entry| {
-                    dock_spec(
-                        DockAction::Command(entry.command),
-                        command_palette_label(entry),
-                        DockButtonLayout::FullWidth,
-                        DockButtonTone::Normal,
-                    )
-                })
-                .collect()
-        }
-    }
-}
-
-#[cfg(test)]
-fn dock_specs(state: &State, mode: DockMode) -> Vec<DockButtonSpec> {
-    let rail_width = CELL_W * DISPLAY_WIDTH as f32;
-    if state.pending.is_some()
-        || state.modal.is_some()
-        || state.game.end != mrzavec::game::EndState::Playing
-        || mode == DockMode::Gameplay
-    {
-        base_dock_specs(state, rail_width)
-    } else {
-        let mut specs = palette_content_specs(state, mode, rail_width);
-        specs.extend(palette_navigation_specs(state, mode, rail_width));
-        specs
-    }
-}
-
-fn mode_page_count(state: &State, mode: DockMode, rail_width: f32) -> usize {
-    let entries = match mode {
-        DockMode::ContextActions { .. } => context_overlay_commands(state, rail_width).len(),
-        DockMode::Category { category, .. } => HELP_ENTRIES
+        ActionMenuMode::CommandCategory { category, .. } => HELP_ENTRIES
             .iter()
             .filter(|entry| entry.print && entry.command != '\0' && entry.category == category)
-            .count(),
-        DockMode::Categories { .. } => CommandCategory::ALL.len(),
-        DockMode::Gameplay => 0,
-    };
-    entries.div_ceil(PALETTE_PAGE_SIZE).max(1)
-}
-
-fn mode_page(mode: DockMode) -> usize {
-    match mode {
-        DockMode::Categories { page }
-        | DockMode::ContextActions { page }
-        | DockMode::Category { page, .. } => page,
-        DockMode::Gameplay => 0,
+            .map(|entry| {
+                action_spec(
+                    TouchAction::Command(entry.command),
+                    command_palette_label(entry),
+                    ActionButtonLayout::Content,
+                    ActionTone::Normal,
+                    entry.action_priority.unwrap_or(0),
+                )
+            })
+            .collect(),
     }
 }
 
-fn palette_heading(state: &State, mode: DockMode, rail_width: f32) -> String {
+fn mode_page_count(state: &State, mode: ActionMenuMode, capacity: usize) -> usize {
+    action_menu_specs(state, mode)
+        .len()
+        .div_ceil(capacity.max(1))
+        .max(1)
+}
+
+fn mode_page(mode: ActionMenuMode) -> usize {
     match mode {
-        DockMode::Gameplay => String::new(),
-        DockMode::Categories { .. } => commands_heading(),
-        DockMode::ContextActions { page } => {
-            let count = context_overlay_commands(state, rail_width).len();
-            let pages = mode_page_count(state, mode, rail_width);
-            format!(
-                "{} · {count} · {}/{}",
-                context_options_heading(),
-                page.min(pages - 1) + 1,
-                pages
-            )
+        ActionMenuMode::Context { page, .. }
+        | ActionMenuMode::CommandCategories { page, .. }
+        | ActionMenuMode::CommandCategory { page, .. } => page,
+        ActionMenuMode::Closed => 0,
+    }
+}
+
+fn action_heading(mode: ActionMenuMode, page: usize, page_count: usize) -> String {
+    let pages = format!(" · {}/{}", page + 1, page_count);
+    match mode {
+        ActionMenuMode::Closed => String::new(),
+        ActionMenuMode::Context { context, .. } => match context {
+            ActionContext::Player => format!("{}{}", speak(ACTIONS_LABEL), pages),
+            ActionContext::Tile { target, .. } => {
+                format!(
+                    "{} · {},{}{}",
+                    speak(ACTIONS_LABEL),
+                    target.x,
+                    target.y,
+                    pages
+                )
+            }
+        },
+        ActionMenuMode::CommandCategories { .. } => {
+            format!("{}{}", commands_heading(), pages)
         }
-        DockMode::Category { category, page } => {
-            let pages = mode_page_count(state, mode, rail_width);
+        ActionMenuMode::CommandCategory { category, .. } => {
             format!(
-                "{} / {} · {}/{}",
+                "{} / {}{}",
                 commands_heading(),
                 speak(category.label()),
-                page.min(pages - 1) + 1,
                 pages
             )
         }
     }
 }
 
-fn navigation_spec(action: DockAction, label: impl Into<String>, enabled: bool) -> DockButtonSpec {
-    dock_spec(
-        if enabled {
-            action
-        } else {
-            DockAction::Disabled
-        },
-        label,
-        DockButtonLayout::Navigation,
-        if enabled {
-            DockButtonTone::Normal
-        } else {
-            DockButtonTone::Disabled
-        },
-    )
-}
-
-fn palette_navigation_specs(state: &State, mode: DockMode, rail_width: f32) -> Vec<DockButtonSpec> {
+fn action_navigation_specs(
+    state: &State,
+    mode: ActionMenuMode,
+    capacity: usize,
+) -> Vec<ActionSpec> {
     let page = mode_page(mode);
-    let page_count = mode_page_count(state, mode, rail_width);
+    let page_count = mode_page_count(state, mode, capacity);
+    let lead = if matches!(mode, ActionMenuMode::Context { .. }) {
+        navigation_spec(TouchAction::OpenAllCommands, speak(COMMANDS_LABEL), true)
+    } else {
+        navigation_spec(TouchAction::Back, "←", true)
+    };
     vec![
-        navigation_spec(
-            DockAction::BackToCategories,
-            format!("← {}", commands_heading()),
-            matches!(mode, DockMode::Category { .. }),
-        ),
-        navigation_spec(DockAction::PreviousPage, "←", page > 0),
-        navigation_spec(DockAction::NextPage, "Dalje →", page + 1 < page_count),
-        navigation_spec(DockAction::ClosePalette, "^[ Escape", true),
+        lead,
+        navigation_spec(TouchAction::PreviousPage, "←", page > 0),
+        navigation_spec(TouchAction::NextPage, "Dalje →", page + 1 < page_count),
+        navigation_spec(TouchAction::Close, "^[ Escape", true),
     ]
 }
 
-fn dock_height(rows: usize) -> f32 {
-    let rows = rows.max(1);
-    DOCK_BUTTON_HEIGHT * rows as f32 + DOCK_GAP * (rows + 1) as f32
-}
-
-fn calculate_terminal_layout(window_size: Vec2, dock_height: f32) -> TerminalLayout {
-    let available_height = (window_size.y - dock_height).max(1.0);
+fn calculate_terminal_layout(window_size: Vec2) -> TerminalLayout {
     let logical_size = Vec2::new(
         CELL_W * DISPLAY_WIDTH as f32,
         CELL_H * DISPLAY_HEIGHT as f32,
     );
     let scale = (window_size.x / logical_size.x)
-        .min(available_height / logical_size.y)
+        .min(window_size.y / logical_size.y)
         .clamp(0.1, 1.0);
     let rendered_size = logical_size * scale;
     TerminalLayout {
         origin: Vec2::new(
             (window_size.x - rendered_size.x) / 2.0,
-            (available_height - rendered_size.y) / 2.0,
+            (window_size.y - rendered_size.y) / 2.0,
         ),
         scale,
         logical_size,
         rendered_size,
-        dock_height,
     }
 }
 
-fn compact_columns(spec_count: usize, rail_width: f32, ordinary_gameplay: bool) -> usize {
-    if spec_count == 0 {
-        return 1;
-    }
-    let width_capacity = rail_capacity(rail_width, DOCK_MIN_BUTTON_WIDTH);
-    let maximum = if ordinary_gameplay {
-        spec_count
+fn action_sheet_columns(width: f32) -> usize {
+    if width >= ACTION_MIN_COLUMN_WIDTH * 2.0 + ACTION_GAP * 3.0 {
+        2
     } else {
-        DOCK_MAX_PROMPT_COLUMNS
-    };
-    spec_count.min(width_capacity).min(maximum).max(1)
-}
-
-fn calculate_dock_layout(
-    terminal: TerminalLayout,
-    spec_count: usize,
-    ordinary_gameplay: bool,
-) -> DockLayout {
-    let columns = compact_columns(spec_count, terminal.rendered_size.x, ordinary_gameplay);
-    let rows = spec_count.max(1).div_ceil(columns);
-    let rail_width = terminal.rendered_size.x;
-    let button_width = ((rail_width - DOCK_GAP * (columns + 1) as f32) / columns as f32).max(1.0);
-    DockLayout {
-        rail_left: terminal.origin.x,
-        rail_width,
-        rows,
-        columns,
-        button_width,
-        height: dock_height(rows),
+        1
     }
 }
 
-fn palette_overlay_height(content_count: usize) -> f32 {
-    DOCK_GAP * (content_count + 3) as f32
-        + DOCK_HEADER_HEIGHT
-        + content_count as f32 * DOCK_NAVIGATION_HEIGHT
-        + DOCK_NAVIGATION_HEIGHT
+fn action_sheet_capacity(window_height: f32, width: f32) -> (usize, usize) {
+    let columns = action_sheet_columns(width);
+    let maximum_height = (window_height * ACTION_MAX_HEIGHT_FRACTION).max(
+        ACTION_HEADER_HEIGHT + ACTION_BUTTON_HEIGHT + ACTION_NAVIGATION_HEIGHT + ACTION_GAP * 4.0,
+    );
+    let fixed = ACTION_HEADER_HEIGHT + ACTION_NAVIGATION_HEIGHT + ACTION_GAP * 4.0;
+    let rows =
+        (((maximum_height - fixed) / (ACTION_BUTTON_HEIGHT + ACTION_GAP)).floor() as usize).max(1);
+    (columns, rows * columns)
+}
+
+fn action_button_width(width: f32, columns: usize) -> f32 {
+    let panel_inset = ACTION_GAP * 2.0 + ACTION_PANEL_BORDER_WIDTH * 2.0;
+    let column_gaps = ACTION_GAP * columns.saturating_sub(1) as f32;
+    ((width - panel_inset - column_gaps) / columns as f32).max(1.0)
+}
+
+fn tile_sheet_top(
+    window_height: f32,
+    terminal: TerminalLayout,
+    sheet_height: f32,
+    selected_cell: PointerCell,
+) -> f32 {
+    let cell_bottom =
+        terminal.origin.y + (selected_cell.row as f32 + 1.0) * CELL_H * terminal.scale;
+    let bottom_top = window_height - sheet_height;
+    if cell_bottom <= bottom_top {
+        bottom_top
+    } else {
+        0.0
+    }
+}
+
+fn prompt_page_count(state: &State, capacity: usize) -> usize {
+    prompt_choice_specs(state).map_or(1, |(_, choices)| {
+        choices.len().div_ceil(capacity.max(1)).max(1)
+    })
 }
 
 fn prompt_choice_overlay_layout(
     state: &State,
     prompt_page: usize,
-    window_height: f32,
-) -> Option<DockOverlayLayout> {
+    window_size: Vec2,
+    terminal: TerminalLayout,
+) -> Option<ActionSheetLayout> {
     let (heading, choices) = prompt_choice_specs(state)?;
     if choices.is_empty() {
         return None;
     }
-    let page_count = choices.len().div_ceil(PROMPT_CHOICE_PAGE_SIZE).max(1);
+    let (columns, capacity) = action_sheet_capacity(window_size.y, terminal.rendered_size.x);
+    let page_count = choices.len().div_ceil(capacity).max(1);
     let page = prompt_page.min(page_count - 1);
     let content: Vec<_> = choices
         .into_iter()
-        .skip(page * PROMPT_CHOICE_PAGE_SIZE)
-        .take(PROMPT_CHOICE_PAGE_SIZE)
+        .skip(page * capacity)
+        .take(capacity)
         .collect();
     let navigation = vec![
-        navigation_spec(DockAction::PreviousPromptPage, "←", page > 0),
-        navigation_spec(DockAction::NextPromptPage, "Dalje →", page + 1 < page_count),
-        dock_spec(
-            DockAction::Command('\u{1b}'),
+        navigation_spec(TouchAction::PreviousPromptPage, "←", page > 0),
+        navigation_spec(
+            TouchAction::NextPromptPage,
+            "Dalje →",
+            page + 1 < page_count,
+        ),
+        action_spec(
+            TouchAction::Command('\u{1b}'),
             "^[ Escape",
-            DockButtonLayout::Navigation,
-            DockButtonTone::Normal,
+            ActionButtonLayout::Navigation,
+            ActionTone::Normal,
+            0,
         ),
     ];
-    let desired_height = palette_overlay_height(content.len());
-    Some(DockOverlayLayout {
+    let rows = content.len().max(1).div_ceil(columns);
+    let height = ACTION_HEADER_HEIGHT
+        + ACTION_NAVIGATION_HEIGHT
+        + rows as f32 * ACTION_BUTTON_HEIGHT
+        + ACTION_GAP * (rows + 4) as f32;
+    let width = terminal.rendered_size.x;
+    Some(ActionSheetLayout {
         heading: format!("{heading} · {}/{}", page + 1, page_count),
-        height: desired_height.min((window_height - DOCK_GAP * 2.0).max(dock_height(1))),
+        left: terminal.origin.x,
+        top: terminal.origin.y + terminal.rendered_size.y - height,
+        width,
+        height,
+        columns,
+        button_width: action_button_width(width, columns),
         content,
         navigation,
+        selected_cell: None,
     })
 }
 
-fn overlay_layout(
+fn action_sheet_layout(
     state: &State,
-    mode: DockMode,
+    mode: ActionMenuMode,
     prompt_page: usize,
+    window_size: Vec2,
     terminal: TerminalLayout,
-    window_height: f32,
-) -> Option<DockOverlayLayout> {
-    if let Some(overlay) = prompt_choice_overlay_layout(state, prompt_page, window_height) {
-        return Some(overlay);
+) -> Option<ActionSheetLayout> {
+    if let Some(sheet) = prompt_choice_overlay_layout(state, prompt_page, window_size, terminal) {
+        return Some(sheet);
     }
-    if mode == DockMode::Gameplay {
+    if state.pending.is_some()
+        || state.modal.is_some()
+        || state.game.end != mrzavec::game::EndState::Playing
+    {
+        let content = modal_action_specs(state);
+        if content.is_empty() {
+            return None;
+        }
+        let (columns, capacity) = action_sheet_capacity(window_size.y, terminal.rendered_size.x);
+        let content: Vec<_> = content.into_iter().take(capacity).collect();
+        let rows = content.len().max(1).div_ceil(columns);
+        let height = ACTION_HEADER_HEIGHT
+            + rows as f32 * ACTION_BUTTON_HEIGHT
+            + ACTION_GAP * (rows + 3) as f32;
+        let width = terminal.rendered_size.x;
+        return Some(ActionSheetLayout {
+            heading: speak(ACTIONS_LABEL),
+            left: terminal.origin.x,
+            top: terminal.origin.y + terminal.rendered_size.y - height,
+            width,
+            height,
+            columns,
+            button_width: action_button_width(width, columns),
+            content,
+            navigation: Vec::new(),
+            selected_cell: None,
+        });
+    }
+    if mode == ActionMenuMode::Closed {
         return None;
     }
-    let rail_width = terminal.rendered_size.x;
-    let content = palette_content_specs(state, mode, rail_width);
-    let navigation = palette_navigation_specs(state, mode, rail_width);
-    let desired_height = palette_overlay_height(content.len());
-    Some(DockOverlayLayout {
-        heading: palette_heading(state, mode, rail_width),
-        height: desired_height.min((window_height - DOCK_GAP * 2.0).max(dock_height(1))),
+    let (columns, capacity) = action_sheet_capacity(window_size.y, terminal.rendered_size.x);
+    let all_content = action_menu_specs(state, mode);
+    if all_content.is_empty() {
+        return None;
+    }
+    let page_count = all_content.len().div_ceil(capacity).max(1);
+    let page = mode_page(mode).min(page_count - 1);
+    let content: Vec<_> = all_content
+        .into_iter()
+        .skip(page * capacity)
+        .take(capacity)
+        .collect();
+    let navigation = action_navigation_specs(state, mode, capacity);
+    let rows = content.len().max(1).div_ceil(columns);
+    let height = ACTION_HEADER_HEIGHT
+        + ACTION_NAVIGATION_HEIGHT
+        + rows as f32 * ACTION_BUTTON_HEIGHT
+        + ACTION_GAP * (rows + 4) as f32;
+    let width = terminal.rendered_size.x;
+    let selected_cell = match mode {
+        ActionMenuMode::Context {
+            context: ActionContext::Tile { target, .. },
+            ..
+        }
+        | ActionMenuMode::CommandCategories {
+            context: ActionContext::Tile { target, .. },
+            ..
+        }
+        | ActionMenuMode::CommandCategory {
+            context: ActionContext::Tile { target, .. },
+            ..
+        } => Some(PointerCell {
+            column: target.x as usize,
+            row: DUNGEON_FIRST_ROW + target.y as usize - 1,
+        }),
+        _ => None,
+    };
+    let top = selected_cell.map_or(
+        terminal.origin.y + terminal.rendered_size.y - height,
+        |selected_cell| tile_sheet_top(window_size.y, terminal, height, selected_cell),
+    );
+    Some(ActionSheetLayout {
+        heading: action_heading(mode, page, page_count),
+        left: terminal.origin.x,
+        top,
+        width,
+        height,
+        columns,
+        button_width: action_button_width(width, columns),
         content,
         navigation,
+        selected_cell,
     })
 }
 
 fn calculate_screen_layout_with_prompt_page(
     window_size: Vec2,
     state: &State,
-    mode: DockMode,
+    mode: ActionMenuMode,
     prompt_page: usize,
 ) -> ScreenLayout {
-    let ordinary_gameplay = state.pending.is_none()
-        && state.modal.is_none()
-        && state.game.end == mrzavec::game::EndState::Playing;
-    let mut rows = 1;
-    for _ in 0..4 {
-        let terminal = calculate_terminal_layout(window_size, dock_height(rows));
-        let base_specs = base_dock_specs(state, terminal.rendered_size.x);
-        let dock = calculate_dock_layout(terminal, base_specs.len(), ordinary_gameplay);
-        if dock.rows == rows {
-            return ScreenLayout {
-                viewport_size: window_size,
-                terminal,
-                dock,
-                overlay: overlay_layout(state, mode, prompt_page, terminal, window_size.y),
-                base_specs,
-            };
-        }
-        rows = dock.rows;
-    }
-    let terminal = calculate_terminal_layout(window_size, dock_height(rows));
-    let base_specs = base_dock_specs(state, terminal.rendered_size.x);
-    let dock = calculate_dock_layout(terminal, base_specs.len(), ordinary_gameplay);
+    let terminal = calculate_terminal_layout(window_size);
     ScreenLayout {
         viewport_size: window_size,
         terminal,
-        dock,
-        overlay: overlay_layout(state, mode, prompt_page, terminal, window_size.y),
-        base_specs,
+        action_sheet: action_sheet_layout(state, mode, prompt_page, window_size, terminal),
     }
 }
 
 #[cfg(test)]
-fn calculate_screen_layout(window_size: Vec2, state: &State, mode: DockMode) -> ScreenLayout {
+fn calculate_screen_layout(window_size: Vec2, state: &State, mode: ActionMenuMode) -> ScreenLayout {
     calculate_screen_layout_with_prompt_page(window_size, state, mode, 0)
 }
 
-fn normalized_dock_mode(state: &State, mode: DockMode, rail_width: f32) -> DockMode {
+fn normalized_action_mode(state: &State, mode: ActionMenuMode, capacity: usize) -> ActionMenuMode {
     if state.pending.is_some()
         || state.modal.is_some()
         || state.game.end != mrzavec::game::EndState::Playing
     {
-        return DockMode::Gameplay;
+        return ActionMenuMode::Closed;
     }
     match mode {
-        DockMode::ContextActions { page } => {
-            let commands = context_overlay_commands(state, rail_width);
-            if commands.is_empty() {
-                DockMode::Gameplay
+        ActionMenuMode::Context { context, page } => {
+            let count = context_actions(state, context).len();
+            if count == 0 {
+                ActionMenuMode::Closed
             } else {
-                DockMode::ContextActions {
-                    page: page.min(commands.len().div_ceil(PALETTE_PAGE_SIZE).max(1) - 1),
+                ActionMenuMode::Context {
+                    context,
+                    page: page.min(count.div_ceil(capacity).max(1) - 1),
                 }
             }
         }
-        DockMode::Category { category, page } => {
+        ActionMenuMode::CommandCategory {
+            context,
+            category,
+            page,
+        } => {
             let entry_count = HELP_ENTRIES
                 .iter()
                 .filter(|entry| entry.print && entry.command != '\0' && entry.category == category)
                 .count();
-            DockMode::Category {
+            ActionMenuMode::CommandCategory {
+                context,
                 category,
-                page: page.min(entry_count.div_ceil(PALETTE_PAGE_SIZE).max(1) - 1),
+                page: page.min(entry_count.div_ceil(capacity).max(1) - 1),
             }
         }
-        DockMode::Categories { page } => {
-            let page_count = CommandCategory::ALL
-                .len()
-                .div_ceil(PALETTE_PAGE_SIZE)
-                .max(1);
-            DockMode::Categories {
+        ActionMenuMode::CommandCategories { context, page } => {
+            let page_count = CommandCategory::ALL.len().div_ceil(capacity).max(1);
+            ActionMenuMode::CommandCategories {
+                context,
                 page: page.min(page_count - 1),
             }
         }
-        DockMode::Gameplay => mode,
+        ActionMenuMode::Closed => mode,
     }
 }
 
-fn normalize_prompt_choice_state(state: &State, dock_ui: &mut DockUi) {
+fn normalize_prompt_choice_state(state: &State, action_ui: &mut ActionUi, capacity: usize) {
     let prompt_pending = prompt_choice_pending(state);
-    if dock_ui.prompt_pending != prompt_pending {
-        dock_ui.prompt_pending = prompt_pending;
-        dock_ui.prompt_page = match prompt_pending {
-            Some(Pending::Options(index)) => index / PROMPT_CHOICE_PAGE_SIZE,
+    if action_ui.prompt_pending != prompt_pending {
+        action_ui.prompt_pending = prompt_pending;
+        action_ui.prompt_page = match prompt_pending {
+            Some(Pending::Options(index)) => index / capacity.max(1),
             _ => 0,
         };
     }
-    if let Some((_, choices)) = prompt_choice_specs(state) {
-        let page_count = choices.len().div_ceil(PROMPT_CHOICE_PAGE_SIZE).max(1);
-        dock_ui.prompt_page = dock_ui.prompt_page.min(page_count - 1);
+    if prompt_pending.is_some() {
+        action_ui.prompt_page = action_ui
+            .prompt_page
+            .min(prompt_page_count(state, capacity) - 1);
     } else {
-        dock_ui.prompt_page = 0;
+        action_ui.prompt_page = 0;
     }
+}
+
+fn normalize_action_ui_state(state: &State, action_ui: &mut ActionUi, capacity: usize) {
+    if action_ui.mode != ActionMenuMode::Closed && action_ui.context_depth != Some(state.game.depth)
+    {
+        action_ui.mode = ActionMenuMode::Closed;
+    }
+    action_ui.mode = normalized_action_mode(state, action_ui.mode, capacity);
+    if action_ui.mode == ActionMenuMode::Closed {
+        action_ui.context_depth = None;
+    }
+    normalize_prompt_choice_state(state, action_ui, capacity);
 }
 
 fn update_screen_layout(
     state: Res<State>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut dock_ui: ResMut<DockUi>,
+    mut action_ui: ResMut<ActionUi>,
     mut screen: ResMut<ScreenLayout>,
     #[cfg(test)] mut calculations: Option<ResMut<LayoutCalculationSamples>>,
 ) {
@@ -2126,26 +2265,25 @@ fn update_screen_layout(
         return;
     };
     let window_size = Vec2::new(window.width(), window.height());
-    if !state.is_changed() && screen.viewport_size == window_size && !dock_ui.is_changed() {
+    if !state.is_changed() && screen.viewport_size == window_size && !action_ui.is_changed() {
         return;
     }
     #[cfg(test)]
     if let Some(calculations) = calculations.as_mut() {
         calculations.0 += 1;
     }
-    let one_row_terminal = calculate_terminal_layout(window_size, dock_height(1));
-    let mut next_dock_ui = *dock_ui;
-    next_dock_ui.mode =
-        normalized_dock_mode(&state, next_dock_ui.mode, one_row_terminal.rendered_size.x);
-    normalize_prompt_choice_state(&state, &mut next_dock_ui);
+    let terminal = calculate_terminal_layout(window_size);
+    let (_, capacity) = action_sheet_capacity(window_size.y, terminal.rendered_size.x);
+    let mut next_action_ui = *action_ui;
+    normalize_action_ui_state(&state, &mut next_action_ui, capacity);
     let next = calculate_screen_layout_with_prompt_page(
         window_size,
         &state,
-        next_dock_ui.mode,
-        next_dock_ui.prompt_page,
+        next_action_ui.mode,
+        next_action_ui.prompt_page,
     );
-    if *dock_ui != next_dock_ui {
-        *dock_ui = next_dock_ui;
+    if *action_ui != next_action_ui {
+        *action_ui = next_action_ui;
     }
     if *screen != next {
         *screen = next;
@@ -2164,13 +2302,10 @@ fn layout_terminal(
     let Ok(window) = windows.single() else {
         return;
     };
-    let available_height = (window.height() - screen.dock.height).max(1.0);
-    for (mut node, viewport, grid, dock) in &mut nodes {
+    for (mut node, viewport, grid) in &mut nodes {
         if viewport.is_some() {
-            node.height = px(available_height);
+            node.height = px(window.height());
             node.flex_grow = 0.0;
-        } else if dock.is_some() {
-            node.height = px(screen.dock.height);
         } else if grid.is_some() {
             node.width = px(screen.terminal.rendered_size.x);
             node.height = px(screen.terminal.rendered_size.y);
@@ -2186,13 +2321,12 @@ fn layout_terminal(
     }
 }
 
-fn sync_dock(
+fn sync_action_sheet(
     mut commands: Commands,
     screen: Res<ScreenLayout>,
-    dock_root: Query<Entity, With<DockRoot>>,
     game_root: Query<Entity, With<GameRoot>>,
-    overlays: Query<Entity, With<PaletteOverlay>>,
-    mut press: ResMut<DockPress>,
+    overlays: Query<Entity, With<ActionOverlay>>,
+    mut press: ResMut<ActionPress>,
 ) {
     if !screen.is_changed() {
         return;
@@ -2201,87 +2335,34 @@ fn sync_dock(
     for overlay in &overlays {
         commands.entity(overlay).despawn();
     }
-    let Ok(dock_root) = dock_root.single() else {
+    let (Ok(game_root), Some(sheet)) = (game_root.single(), screen.action_sheet.as_ref()) else {
         return;
     };
-    commands.entity(dock_root).despawn_children();
-    commands.entity(dock_root).with_children(|dock| {
-        dock.spawn(Node {
-            position_type: PositionType::Absolute,
-            left: px(screen.dock.rail_left),
-            top: px(0),
-            width: px(screen.dock.rail_width),
-            height: percent(100),
-            flex_direction: FlexDirection::Row,
-            flex_wrap: if screen.dock.rows == 1 {
-                FlexWrap::NoWrap
-            } else {
-                FlexWrap::Wrap
-            },
-            justify_content: JustifyContent::Start,
-            align_content: AlignContent::Center,
-            align_items: AlignItems::Center,
-            column_gap: px(DOCK_GAP),
-            row_gap: px(DOCK_GAP),
-            padding: UiRect::all(px(DOCK_GAP)),
-            ..default()
-        })
-        .with_children(|rail| {
-            for spec in &screen.base_specs {
-                if spec.layout == DockButtonLayout::Spacer {
-                    rail.spawn(Node {
-                        width: px(screen.dock.button_width),
-                        height: px(DOCK_BUTTON_HEIGHT),
-                        flex_shrink: 0.0,
-                        ..default()
-                    });
-                    continue;
-                }
-                let (background, text, border) = button_colors(spec.tone, false, false);
-                rail.spawn((
-                    Button,
-                    DockButton {
-                        action: spec.action,
-                        tone: spec.tone,
-                    },
-                    Node {
-                        width: px(screen.dock.button_width),
-                        height: px(DOCK_BUTTON_HEIGHT),
-                        flex_shrink: 0.0,
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::horizontal(px(6)),
-                        border: UiRect::all(px(1)),
-                        ..default()
-                    },
-                    BackgroundColor(background),
-                    BorderColor::all(border),
-                ))
-                .with_child((
-                    Text::new(spec.label.clone()),
-                    TextFont {
-                        font_size: FontSize::Px(if screen.dock.button_width < 92.0 {
-                            14.0
-                        } else {
-                            15.0
-                        }),
-                        ..default()
-                    },
-                    TextColor(text),
-                    TextLayout::justify(Justify::Center),
-                ));
-            }
-        });
-    });
-
-    let (Ok(game_root), Some(overlay)) = (game_root.single(), screen.overlay.as_ref()) else {
-        return;
-    };
-    let navigation_width =
-        ((screen.dock.rail_width - DOCK_GAP * 5.0) / overlay.navigation.len() as f32).max(1.0);
     commands.entity(game_root).with_children(|game| {
+        if let Some(cell) = sheet.selected_cell {
+            game.spawn((
+                ActionOverlay,
+                SelectedCellHighlight,
+                GlobalZIndex(5),
+                FocusPolicy::Pass,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(screen.terminal.origin.x
+                        + cell.column as f32 * CELL_W * screen.terminal.scale),
+                    top: px(
+                        screen.terminal.origin.y + cell.row as f32 * CELL_H * screen.terminal.scale
+                    ),
+                    width: px(CELL_W * screen.terminal.scale),
+                    height: px(CELL_H * screen.terminal.scale),
+                    border: UiRect::all(px(2)),
+                    ..default()
+                },
+                BorderColor::all(GLYPH_COLOR),
+                BackgroundColor(Color::NONE),
+            ));
+        }
         game.spawn((
-            PaletteOverlay,
+            ActionOverlay,
             GlobalZIndex(10),
             FocusPolicy::Block,
             Node {
@@ -2299,35 +2380,35 @@ fn sync_dock(
                     FocusPolicy::Block,
                     Node {
                         position_type: PositionType::Absolute,
-                        left: px(screen.dock.rail_left),
-                        bottom: px(0),
-                        width: px(screen.dock.rail_width),
-                        height: px(overlay.height),
+                        left: px(sheet.left),
+                        top: px(sheet.top),
+                        width: px(sheet.width),
+                        height: px(sheet.height),
                         flex_direction: FlexDirection::Column,
                         justify_content: JustifyContent::Start,
                         align_items: AlignItems::Stretch,
-                        row_gap: px(DOCK_GAP),
-                        padding: UiRect::all(px(DOCK_GAP)),
-                        border: UiRect::all(px(1)),
+                        row_gap: px(ACTION_GAP),
+                        padding: UiRect::all(px(ACTION_GAP)),
+                        border: UiRect::all(px(ACTION_PANEL_BORDER_WIDTH)),
                         ..default()
                     },
-                    BackgroundColor(DOCK_BACKGROUND_COLOR),
-                    BorderColor::all(DOCK_BORDER_COLOR),
+                    BackgroundColor(ACTION_BACKGROUND_COLOR),
+                    BorderColor::all(ACTION_BORDER_COLOR),
                 ))
                 .with_children(|panel| {
                     panel
                         .spawn(Node {
                             width: percent(100),
-                            height: px(DOCK_HEADER_HEIGHT),
+                            height: px(ACTION_HEADER_HEIGHT),
                             flex_shrink: 0.0,
                             justify_content: JustifyContent::Center,
                             align_items: AlignItems::Center,
                             border: UiRect::bottom(px(1)),
                             ..default()
                         })
-                        .insert(BorderColor::all(DOCK_DIVIDER_COLOR))
+                        .insert(BorderColor::all(ACTION_DIVIDER_COLOR))
                         .with_child((
-                            Text::new(overlay.heading.clone()),
+                            Text::new(sheet.heading.clone()),
                             TextFont {
                                 font_size: FontSize::Px(15.0),
                                 ..default()
@@ -2335,65 +2416,35 @@ fn sync_dock(
                             TextColor(GLYPH_COLOR),
                             TextLayout::justify(Justify::Center),
                         ));
-                    for spec in &overlay.content {
-                        let (background, text, border) = button_colors(spec.tone, false, false);
-                        panel
-                            .spawn((
-                                Button,
-                                DockButton {
-                                    action: spec.action,
-                                    tone: spec.tone,
-                                },
-                                Node {
-                                    width: percent(100),
-                                    height: px(DOCK_NAVIGATION_HEIGHT),
-                                    flex_shrink: 0.0,
-                                    justify_content: JustifyContent::Center,
-                                    align_items: AlignItems::Center,
-                                    padding: UiRect::horizontal(px(8)),
-                                    border: UiRect::all(px(1)),
-                                    ..default()
-                                },
-                                BackgroundColor(background),
-                                BorderColor::all(border),
-                            ))
-                            .with_child((
-                                Text::new(spec.label.clone()),
-                                TextFont {
-                                    font_size: FontSize::Px(15.0),
-                                    ..default()
-                                },
-                                TextColor(text),
-                                TextLayout::justify(Justify::Center),
-                            ));
-                    }
                     panel
                         .spawn(Node {
                             width: percent(100),
-                            height: px(DOCK_NAVIGATION_HEIGHT),
-                            flex_shrink: 0.0,
+                            flex_grow: 1.0,
                             flex_direction: FlexDirection::Row,
-                            column_gap: px(DOCK_GAP),
+                            flex_wrap: FlexWrap::Wrap,
+                            align_content: AlignContent::Start,
+                            column_gap: px(ACTION_GAP),
+                            row_gap: px(ACTION_GAP),
                             ..default()
                         })
-                        .with_children(|navigation| {
-                            for spec in &overlay.navigation {
+                        .with_children(|content| {
+                            for spec in &sheet.content {
                                 let (background, text, border) =
                                     button_colors(spec.tone, false, false);
-                                navigation
+                                content
                                     .spawn((
                                         Button,
-                                        DockButton {
+                                        ActionButton {
                                             action: spec.action,
                                             tone: spec.tone,
                                         },
                                         Node {
-                                            width: px(navigation_width),
-                                            height: px(DOCK_NAVIGATION_HEIGHT),
+                                            width: px(sheet.button_width),
+                                            height: px(ACTION_BUTTON_HEIGHT),
                                             flex_shrink: 0.0,
                                             justify_content: JustifyContent::Center,
                                             align_items: AlignItems::Center,
-                                            padding: UiRect::horizontal(px(4)),
+                                            padding: UiRect::horizontal(px(8)),
                                             border: UiRect::all(px(1)),
                                             ..default()
                                         },
@@ -2403,7 +2454,7 @@ fn sync_dock(
                                     .with_child((
                                         Text::new(spec.label.clone()),
                                         TextFont {
-                                            font_size: FontSize::Px(14.0),
+                                            font_size: FontSize::Px(15.0),
                                             ..default()
                                         },
                                         TextColor(text),
@@ -2411,121 +2462,311 @@ fn sync_dock(
                                     ));
                             }
                         });
+                    if !sheet.navigation.is_empty() {
+                        let navigation_width = ((sheet.width
+                            - ACTION_GAP * (sheet.navigation.len() + 1) as f32)
+                            / sheet.navigation.len() as f32)
+                            .max(1.0);
+                        panel
+                            .spawn(Node {
+                                width: percent(100),
+                                height: px(ACTION_NAVIGATION_HEIGHT),
+                                flex_shrink: 0.0,
+                                flex_direction: FlexDirection::Row,
+                                column_gap: px(ACTION_GAP),
+                                ..default()
+                            })
+                            .with_children(|navigation| {
+                                for spec in &sheet.navigation {
+                                    let (background, text, border) =
+                                        button_colors(spec.tone, false, false);
+                                    navigation
+                                        .spawn((
+                                            Button,
+                                            ActionButton {
+                                                action: spec.action,
+                                                tone: spec.tone,
+                                            },
+                                            Node {
+                                                width: px(navigation_width),
+                                                height: px(ACTION_NAVIGATION_HEIGHT),
+                                                flex_shrink: 0.0,
+                                                justify_content: JustifyContent::Center,
+                                                align_items: AlignItems::Center,
+                                                padding: UiRect::horizontal(px(4)),
+                                                border: UiRect::all(px(1)),
+                                                ..default()
+                                            },
+                                            BackgroundColor(background),
+                                            BorderColor::all(border),
+                                        ))
+                                        .with_child((
+                                            Text::new(spec.label.clone()),
+                                            TextFont {
+                                                font_size: FontSize::Px(14.0),
+                                                ..default()
+                                            },
+                                            TextColor(text),
+                                            TextLayout::justify(Justify::Center),
+                                        ));
+                                }
+                            });
+                    }
                 });
         });
     });
 }
 
-fn button_colors(tone: DockButtonTone, armed: bool, hovered: bool) -> (Color, Color, Color) {
+fn button_colors(tone: ActionTone, armed: bool, hovered: bool) -> (Color, Color, Color) {
     match (tone, armed, hovered) {
-        (DockButtonTone::Disabled, _, _) => (
-            DOCK_BUTTON_COLOR,
-            DOCK_DISABLED_COLOR,
-            DOCK_DISABLED_BORDER_COLOR,
+        (ActionTone::Disabled, _, _) => (
+            ACTION_BUTTON_COLOR,
+            ACTION_DISABLED_COLOR,
+            ACTION_DISABLED_BORDER_COLOR,
         ),
-        (DockButtonTone::Urgent, true, _) => (DOCK_BUTTON_COLOR, GLYPH_COLOR, DOCK_BORDER_COLOR),
-        (DockButtonTone::Urgent, false, _) => {
-            (DOCK_BUTTON_PRESSED_COLOR, Color::BLACK, GLYPH_COLOR)
-        }
-        (DockButtonTone::Normal, true, _) => (DOCK_BUTTON_PRESSED_COLOR, Color::BLACK, GLYPH_COLOR),
-        (DockButtonTone::Normal, false, true) => {
-            (DOCK_BUTTON_HOVERED_COLOR, GLYPH_COLOR, DOCK_BORDER_COLOR)
-        }
-        (DockButtonTone::Normal, false, false) => {
-            (DOCK_BUTTON_COLOR, GLYPH_COLOR, DOCK_BORDER_COLOR)
+        (ActionTone::Urgent, true, _) => (ACTION_BUTTON_COLOR, GLYPH_COLOR, ACTION_BORDER_COLOR),
+        (ActionTone::Urgent, false, _) => (ACTION_BUTTON_PRESSED_COLOR, Color::BLACK, GLYPH_COLOR),
+        (ActionTone::Normal, true, _) => (ACTION_BUTTON_PRESSED_COLOR, Color::BLACK, GLYPH_COLOR),
+        (ActionTone::Normal, false, true) => (
+            ACTION_BUTTON_HOVERED_COLOR,
+            GLYPH_COLOR,
+            ACTION_BORDER_COLOR,
+        ),
+        (ActionTone::Normal, false, false) => {
+            (ACTION_BUTTON_COLOR, GLYPH_COLOR, ACTION_BORDER_COLOR)
         }
     }
 }
 
-fn apply_dock_action(
-    action: DockAction,
-    dock_ui: &mut DockUi,
+fn action_context(mode: ActionMenuMode) -> Option<ActionContext> {
+    match mode {
+        ActionMenuMode::Context { context, .. }
+        | ActionMenuMode::CommandCategories { context, .. }
+        | ActionMenuMode::CommandCategory { context, .. } => Some(context),
+        ActionMenuMode::Closed => None,
+    }
+}
+
+fn back_action_menu(action_ui: &mut ActionUi) {
+    action_ui.mode = match action_ui.mode {
+        ActionMenuMode::CommandCategory { context, .. } => {
+            ActionMenuMode::CommandCategories { context, page: 0 }
+        }
+        ActionMenuMode::CommandCategories { context, .. } => {
+            ActionMenuMode::Context { context, page: 0 }
+        }
+        ActionMenuMode::Context { .. } | ActionMenuMode::Closed => ActionMenuMode::Closed,
+    };
+    if action_ui.mode == ActionMenuMode::Closed {
+        action_ui.context_depth = None;
+    }
+}
+
+fn close_action_menu(action_ui: &mut ActionUi) {
+    action_ui.mode = ActionMenuMode::Closed;
+    action_ui.context_depth = None;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionStateEffect {
+    StartTravel(Pos),
+    OptionRow(usize),
+}
+
+fn try_inject(injected: &mut InjectedInput, command: char) -> bool {
+    if injected.0.is_some() {
+        return false;
+    }
+    injected.0 = Some(command);
+    true
+}
+
+fn apply_action(
+    action: TouchAction,
+    action_ui: &mut ActionUi,
     injected: &mut InjectedInput,
-    state: &mut State,
-) {
+    deferred: &mut DeferredTargetInput,
+    state: &State,
+) -> Option<ActionStateEffect> {
     match action {
-        DockAction::Command(command) => {
-            if dock_ui.mode != DockMode::Gameplay {
-                dock_ui.mode = DockMode::Gameplay;
+        TouchAction::Command(command) => {
+            if try_inject(injected, command) {
+                close_action_menu(action_ui);
+                deferred.0 = None;
             }
-            injected.0 = Some(command);
+            None
         }
-        DockAction::OpenPalette => dock_ui.mode = DockMode::Categories { page: 0 },
-        DockAction::OpenContextActions => dock_ui.mode = DockMode::ContextActions { page: 0 },
-        DockAction::OpenCategory(category) => {
-            dock_ui.mode = DockMode::Category { category, page: 0 }
-        }
-        DockAction::PreviousPage => match dock_ui.mode {
-            DockMode::ContextActions { page } => {
-                dock_ui.mode = DockMode::ContextActions {
-                    page: page.saturating_sub(1),
-                }
+        TouchAction::TravelTo(target) => {
+            close_action_menu(action_ui);
+            deferred.0 = None;
+            if state.game.can_travel_to(target) {
+                Some(ActionStateEffect::StartTravel(target))
+            } else {
+                None
             }
-            DockMode::Category { category, page } => {
-                dock_ui.mode = DockMode::Category {
+        }
+        TouchAction::Directional { command, target } => {
+            let view = state.game.pointer_tile_view(target);
+            let still_available = tile_actions(state, target, view.displayed_glyph)
+                .iter()
+                .any(|spec| spec.action == action);
+            if still_available
+                && let Some((direction, _)) = direction_text(state.game.player.pos, target)
+                && try_inject(injected, command)
+            {
+                deferred.0 = Some(DeferredTarget {
+                    command,
+                    origin: state.game.player.pos,
+                    depth: state.game.depth,
+                    target,
+                    answer: DeferredAnswer::Direction(direction),
+                    phase: DeferredPhase::CommandInjected,
+                });
+                close_action_menu(action_ui);
+            }
+            None
+        }
+        TouchAction::IdentifyDisplayedGlyph { target, glyph } => {
+            if state.game.pointer_tile_view(target).in_bounds && try_inject(injected, '/') {
+                deferred.0 = Some(DeferredTarget {
+                    command: '/',
+                    origin: state.game.player.pos,
+                    depth: state.game.depth,
+                    target,
+                    answer: DeferredAnswer::DisplayedGlyph(glyph),
+                    phase: DeferredPhase::CommandInjected,
+                });
+                close_action_menu(action_ui);
+            }
+            None
+        }
+        TouchAction::OpenAllCommands => {
+            if let Some(context) = action_context(action_ui.mode) {
+                action_ui.mode = ActionMenuMode::CommandCategories { context, page: 0 };
+            }
+            None
+        }
+        TouchAction::OpenCategory(category) => {
+            if let Some(context) = action_context(action_ui.mode) {
+                action_ui.mode = ActionMenuMode::CommandCategory {
+                    context,
                     category,
-                    page: page.saturating_sub(1),
+                    page: 0,
+                };
+            }
+            None
+        }
+        TouchAction::PreviousPage => {
+            match action_ui.mode {
+                ActionMenuMode::Context { context, page } => {
+                    action_ui.mode = ActionMenuMode::Context {
+                        context,
+                        page: page.saturating_sub(1),
+                    }
                 }
-            }
-            DockMode::Categories { page } => {
-                dock_ui.mode = DockMode::Categories {
-                    page: page.saturating_sub(1),
-                }
-            }
-            DockMode::Gameplay => {}
-        },
-        DockAction::NextPage => match dock_ui.mode {
-            DockMode::ContextActions { page } => {
-                dock_ui.mode = DockMode::ContextActions { page: page + 1 }
-            }
-            DockMode::Category { category, page } => {
-                dock_ui.mode = DockMode::Category {
+                ActionMenuMode::CommandCategory {
+                    context,
                     category,
-                    page: page + 1,
+                    page,
+                } => {
+                    action_ui.mode = ActionMenuMode::CommandCategory {
+                        context,
+                        category,
+                        page: page.saturating_sub(1),
+                    }
                 }
+                ActionMenuMode::CommandCategories { context, page } => {
+                    action_ui.mode = ActionMenuMode::CommandCategories {
+                        context,
+                        page: page.saturating_sub(1),
+                    }
+                }
+                ActionMenuMode::Closed => {}
             }
-            DockMode::Categories { page } => dock_ui.mode = DockMode::Categories { page: page + 1 },
-            DockMode::Gameplay => {}
-        },
-        DockAction::PreviousPromptPage => {
-            dock_ui.prompt_page = dock_ui.prompt_page.saturating_sub(1);
+            None
         }
-        DockAction::NextPromptPage => {
-            dock_ui.prompt_page += 1;
+        TouchAction::NextPage => {
+            match action_ui.mode {
+                ActionMenuMode::Context { context, page } => {
+                    action_ui.mode = ActionMenuMode::Context {
+                        context,
+                        page: page + 1,
+                    }
+                }
+                ActionMenuMode::CommandCategory {
+                    context,
+                    category,
+                    page,
+                } => {
+                    action_ui.mode = ActionMenuMode::CommandCategory {
+                        context,
+                        category,
+                        page: page + 1,
+                    }
+                }
+                ActionMenuMode::CommandCategories { context, page } => {
+                    action_ui.mode = ActionMenuMode::CommandCategories {
+                        context,
+                        page: page + 1,
+                    }
+                }
+                ActionMenuMode::Closed => {}
+            }
+            None
         }
-        DockAction::OptionRow(index) => apply_option_pointer(state, index),
-        DockAction::BackToCategories => dock_ui.mode = DockMode::Categories { page: 0 },
-        DockAction::ClosePalette => dock_ui.mode = DockMode::Gameplay,
-        DockAction::Disabled => {}
+        TouchAction::PreviousPromptPage => {
+            action_ui.prompt_page = action_ui.prompt_page.saturating_sub(1);
+            None
+        }
+        TouchAction::NextPromptPage => {
+            action_ui.prompt_page += 1;
+            None
+        }
+        TouchAction::OptionRow(index) => Some(ActionStateEffect::OptionRow(index)),
+        TouchAction::Back => {
+            back_action_menu(action_ui);
+            None
+        }
+        TouchAction::Close => {
+            close_action_menu(action_ui);
+            None
+        }
+        TouchAction::Disabled => None,
     }
 }
 
-fn dock_input(
-    input: DockPointerInput,
-    mut buttons: DockButtonQuery,
+fn apply_action_state_effect(effect: ActionStateEffect, state: &mut State) {
+    match effect {
+        ActionStateEffect::StartTravel(target) => {
+            state.game.start_travel(target);
+        }
+        ActionStateEffect::OptionRow(index) => apply_option_pointer(state, index),
+    }
+}
+
+fn action_input(
+    input: ActionPointerInput,
+    mut buttons: ActionButtonQuery,
     mut labels: Query<&mut TextColor>,
-    mut press: ResMut<DockPress>,
-    mut dock_ui: ResMut<DockUi>,
-    mut injected: ResMut<InjectedInput>,
-    mut state: ResMut<State>,
+    mut state: ActionInputState,
 ) {
     let Ok(window) = input.windows.single() else {
         return;
     };
-    if press.armed.is_none() {
+    if state.press.armed.is_none() {
         let pointer = if input.mouse_buttons.just_pressed(MouseButton::Left) {
-            Some(DockPointer::Mouse)
+            Some(ActionPointer::Mouse)
         } else {
             input
                 .touches
                 .iter_just_pressed()
                 .min_by_key(|touch| touch.id())
-                .map(|touch| DockPointer::Touch(touch.id()))
+                .map(|touch| ActionPointer::Touch(touch.id()))
         };
         if let Some(pointer) = pointer {
             let position = match pointer {
-                DockPointer::Mouse => window.physical_cursor_position(),
-                DockPointer::Touch(id) => input
+                ActionPointer::Mouse => window.physical_cursor_position(),
+                ActionPointer::Touch(id) => input
                     .touches
                     .iter_just_pressed()
                     .find(|touch| touch.id() == id)
@@ -2534,10 +2775,10 @@ fn dock_input(
             if let Some(position) = position {
                 for (entity, interaction, button, node, transform, _, _, _) in &mut buttons {
                     if *interaction == Interaction::Pressed
-                        && button.action != DockAction::Disabled
+                        && button.action != TouchAction::Disabled
                         && node.contains_point(*transform, position)
                     {
-                        press.try_arm(ArmedDockButton {
+                        state.press.try_arm(ArmedActionButton {
                             entity,
                             action: button.action,
                             pointer,
@@ -2547,18 +2788,59 @@ fn dock_input(
                     }
                 }
             }
+            if state.press.armed.is_none()
+                && let Some(sheet) = state.screen.action_sheet.as_ref()
+            {
+                let logical_position = match pointer {
+                    ActionPointer::Mouse => window.cursor_position(),
+                    ActionPointer::Touch(id) => input
+                        .touches
+                        .iter_just_pressed()
+                        .find(|touch| touch.id() == id)
+                        .map(|touch| touch.position()),
+                };
+                let inside_sheet = logical_position.is_some_and(|position| {
+                    position.x >= sheet.left
+                        && position.x < sheet.left + sheet.width
+                        && position.y >= sheet.top
+                        && position.y < sheet.top + sheet.height
+                });
+                if !inside_sheet {
+                    let map_answer = logical_position
+                        .and_then(|position| pointer_cell(position, &state.screen.terminal))
+                        .and_then(dungeon_pos_at_cell)
+                        .and_then(|target| match state.game.pending {
+                            Some(pending) if direction_pending(pending) => {
+                                direction_text(state.game.game.player.pos, target)
+                                    .map(|(direction, _)| direction)
+                            }
+                            Some(Pending::IdentifyGlyph) => Some(state.game.game.glyph_at(target)),
+                            _ => None,
+                        });
+                    if let Some(answer) = map_answer {
+                        try_inject(&mut state.injected, answer);
+                    } else if state.game.pending.is_some()
+                        || state.game.modal.is_some()
+                        || state.game.game.end != mrzavec::game::EndState::Playing
+                    {
+                        try_inject(&mut state.injected, '\u{1b}');
+                    } else {
+                        close_action_menu(&mut state.action_ui);
+                    }
+                }
+            }
         }
     }
 
     let mut activation = None;
-    if let Some(mut armed) = press.armed {
+    if let Some(mut armed) = state.press.armed {
         let (position, released, canceled) = match armed.pointer {
-            DockPointer::Mouse => (
+            ActionPointer::Mouse => (
                 window.physical_cursor_position(),
                 input.mouse_buttons.just_released(MouseButton::Left),
                 false,
             ),
-            DockPointer::Touch(id) => {
+            ActionPointer::Touch(id) => {
                 let held = input
                     .touches
                     .get_pressed(id)
@@ -2575,7 +2857,7 @@ fn dock_input(
             }
         };
         if canceled {
-            press.armed = None;
+            state.press.armed = None;
         } else {
             let inside = position.is_some_and(|position| {
                 buttons
@@ -2591,18 +2873,28 @@ fn dock_input(
                 if !armed.canceled && inside {
                     activation = Some(armed.action);
                 }
-                press.armed = None;
+                state.press.armed = None;
             } else {
-                press.armed = Some(armed);
+                state.press.armed = Some(armed);
             }
         }
     }
     if let Some(action) = activation {
-        apply_dock_action(action, &mut dock_ui, &mut injected, &mut state);
+        let effect = apply_action(
+            action,
+            &mut state.action_ui,
+            &mut state.injected,
+            &mut state.deferred,
+            &state.game,
+        );
+        if let Some(effect) = effect {
+            apply_action_state_effect(effect, &mut state.game);
+        }
     }
 
     for (entity, interaction, button, _, _, mut background, mut border, children) in &mut buttons {
-        let armed = press
+        let armed = state
+            .press
             .armed
             .is_some_and(|armed| armed.entity == entity && !armed.canceled);
         let (button_color, text_color, border_color) =
@@ -2619,17 +2911,91 @@ fn dock_input(
     }
 }
 
+fn deferred_pending(command: char, pending: Pending) -> bool {
+    match command {
+        't' => matches!(pending, Pending::ThrowSelect | Pending::ThrowDirection(_)),
+        'z' => matches!(pending, Pending::ZapSelect | Pending::ZapDirection(_)),
+        'f' | 'F' => matches!(pending, Pending::FightDirection(_)),
+        'm' => pending == Pending::MoveDirection,
+        '^' => pending == Pending::TrapDirection,
+        '/' => pending == Pending::IdentifyGlyph,
+        _ => false,
+    }
+}
+
+fn deferred_answer_pending(command: char, pending: Pending) -> bool {
+    match command {
+        't' => matches!(pending, Pending::ThrowDirection(_)),
+        'z' => matches!(pending, Pending::ZapDirection(_)),
+        'f' | 'F' => matches!(pending, Pending::FightDirection(_)),
+        'm' => pending == Pending::MoveDirection,
+        '^' => pending == Pending::TrapDirection,
+        '/' => pending == Pending::IdentifyGlyph,
+        _ => false,
+    }
+}
+
+fn advance_deferred_input(
+    mut deferred: ResMut<DeferredTargetInput>,
+    mut injected: ResMut<InjectedInput>,
+    state: Res<State>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Some(mut target) = deferred.0 else {
+        return;
+    };
+    if state.game.player.pos != target.origin
+        || state.game.depth != target.depth
+        || state.game.end != mrzavec::game::EndState::Playing
+    {
+        deferred.0 = None;
+        return;
+    }
+    match target.phase {
+        DeferredPhase::CommandInjected => {
+            let Some(pending) = state.pending else {
+                deferred.0 = None;
+                return;
+            };
+            if !deferred_pending(target.command, pending) {
+                deferred.0 = None;
+                return;
+            }
+            target.phase = DeferredPhase::WaitingForAnswer;
+            deferred.0 = Some(target);
+            redraw.write(RequestRedraw);
+        }
+        DeferredPhase::WaitingForAnswer => {
+            let Some(pending) = state.pending else {
+                deferred.0 = None;
+                return;
+            };
+            if !deferred_pending(target.command, pending) {
+                deferred.0 = None;
+                return;
+            }
+            if deferred_answer_pending(target.command, pending) && injected.0.is_none() {
+                injected.0 = Some(match target.answer {
+                    DeferredAnswer::Direction(direction) => direction,
+                    DeferredAnswer::DisplayedGlyph(glyph) => glyph,
+                });
+                target.phase = DeferredPhase::AnswerInjected;
+                deferred.0 = Some(target);
+                redraw.write(RequestRedraw);
+            }
+        }
+        DeferredPhase::AnswerInjected => {
+            if injected.0.is_none() {
+                deferred.0 = None;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PointerCell {
     column: usize,
     row: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PointerAction {
-    Key(char),
-    Travel(Pos),
-    OptionRow(usize),
 }
 
 /// Cursor and touch positions supplied by Bevy/winit are logical pixels.
@@ -2661,23 +3027,6 @@ fn dungeon_pos_at_cell(cell: PointerCell) -> Option<Pos> {
         })
 }
 
-fn direction_command_toward(player: Pos, target: Pos) -> Option<char> {
-    let direction = Direction::from_delta(
-        (target.x - player.x).signum(),
-        (target.y - player.y).signum(),
-    )?;
-    Some(match direction {
-        Direction::Left => 'h',
-        Direction::Down => 'j',
-        Direction::Up => 'k',
-        Direction::Right => 'l',
-        Direction::UpLeft => 'y',
-        Direction::UpRight => 'u',
-        Direction::DownLeft => 'b',
-        Direction::DownRight => 'n',
-    })
-}
-
 fn direction_pending(pending: Pending) -> bool {
     matches!(
         pending,
@@ -2687,119 +3036,6 @@ fn direction_pending(pending: Pending) -> bool {
             | Pending::MoveDirection
             | Pending::TrapDirection
     )
-}
-
-fn overlay_start_x(modal: &str) -> usize {
-    let width = modal
-        .lines()
-        .take(STATUS_ROW)
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(0)
-        .min(DISPLAY_WIDTH - 2);
-    (DISPLAY_WIDTH - 1).saturating_sub(width)
-}
-
-fn modal_advances_with_map_tap(state: &State) -> bool {
-    state.game.end != mrzavec::game::EndState::Playing
-        || matches!(
-            state.pending,
-            Some(
-                Pending::MagicDetection
-                    | Pending::FoodDetection
-                    | Pending::Help
-                    | Pending::DiscoveryMore
-                    | Pending::SlowDiscoveryPrompt
-                    | Pending::SlowDiscovery(_)
-                    | Pending::SlowInventory(_)
-                    | Pending::More
-            )
-        )
-}
-
-fn item_menu_letters(game: &Game, pending: Pending) -> Vec<char> {
-    game.player
-        .inventory
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.in_pack && item_matches_selection(game, pending, item.kind))
-        .map(|(index, item)| item.pack_letter.unwrap_or((b'a' + index as u8) as char))
-        .collect()
-}
-
-fn inventory_letters(game: &Game) -> Vec<char> {
-    game.player
-        .inventory
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.in_pack)
-        .map(|(index, item)| item.pack_letter.unwrap_or((b'a' + index as u8) as char))
-        .collect()
-}
-
-fn pointer_action_at_cell(state: &State, cell: PointerCell) -> Option<PointerAction> {
-    if let Some(pending) = state.pending {
-        if direction_pending(pending) {
-            if let Some(modal) = &state.modal {
-                let start_x = overlay_start_x(&modal.text);
-                if cell.column >= start_x && (1..=8).contains(&cell.row) {
-                    return direction_menu_entries()
-                        .nth(cell.row - 1)
-                        .map(|(command, _)| PointerAction::Key(command));
-                }
-            }
-            if let Some(target) = dungeon_pos_at_cell(cell) {
-                return direction_command_toward(state.game.player.pos, target)
-                    .map(PointerAction::Key);
-            }
-        }
-        if pending == Pending::IdentifyGlyph
-            && let Some(target) = dungeon_pos_at_cell(cell)
-        {
-            return Some(PointerAction::Key(state.game.glyph_at(target)));
-        }
-        if let Pending::Options(_) = pending
-            && cell.row < OPTION_COUNT
-        {
-            return Some(PointerAction::OptionRow(cell.row));
-        }
-        if pending == Pending::PickyInventory {
-            let letters = inventory_letters(&state.game);
-            let leading_rows = state.modal.as_deref().map_or(0, |modal| {
-                modal.lines().count().saturating_sub(letters.len())
-            });
-            let absolute_row = state.modal.as_ref().map_or(0, |modal| modal.offset) + cell.row;
-            if let Some(index) = absolute_row.checked_sub(leading_rows)
-                && let Some(letter) = letters.get(index)
-            {
-                return Some(PointerAction::Key(*letter));
-            }
-        }
-        if is_item_selection(pending) {
-            let letters = item_menu_letters(&state.game, pending);
-            let leading_rows = state.modal.as_deref().map_or(0, |modal| {
-                modal.lines().count().saturating_sub(letters.len())
-            });
-            let absolute_row = state.modal.as_ref().map_or(0, |modal| modal.offset) + cell.row;
-            if let Some(index) = absolute_row.checked_sub(leading_rows)
-                && let Some(letter) = letters.get(index)
-            {
-                return Some(PointerAction::Key(*letter));
-            }
-        }
-        if modal_advances_with_map_tap(state) && dungeon_pos_at_cell(cell).is_some() {
-            return Some(PointerAction::Key(' '));
-        }
-        return None;
-    }
-
-    if state.modal.is_some() && state.game.end != mrzavec::game::EndState::Playing {
-        if dungeon_pos_at_cell(cell).is_some() {
-            return Some(PointerAction::Key(' '));
-        }
-        return None;
-    }
-    dungeon_pos_at_cell(cell).map(PointerAction::Travel)
 }
 
 fn apply_option_pointer(state: &mut State, index: usize) {
@@ -2846,11 +3082,10 @@ fn pointer_input(
     touches: Res<Touches>,
     windows: Query<&Window, With<PrimaryWindow>>,
     screen: Res<ScreenLayout>,
-    dock_ui: Res<DockUi>,
-    mut injected: ResMut<InjectedInput>,
+    mut action_ui: ResMut<ActionUi>,
     mut state: ResMut<State>,
 ) {
-    if dock_ui.mode != DockMode::Gameplay || dock_ui.prompt_pending.is_some() {
+    if screen.action_sheet.is_some() {
         return;
     }
     let Ok(window) = windows.single() else {
@@ -2870,30 +3105,46 @@ fn pointer_input(
     else {
         return;
     };
+    if state.pending.is_some()
+        || state.modal.is_some()
+        || state.game.end != mrzavec::game::EndState::Playing
+    {
+        return;
+    }
     if state.game.is_traveling() {
         state.game.cancel_travel();
+    }
+    let player_cell = PointerCell {
+        column: state.game.player.pos.x as usize,
+        row: DUNGEON_FIRST_ROW + state.game.player.pos.y as usize - 1,
+    };
+    if cell == player_cell || cell.row == STATUS_ROW {
+        action_ui.mode = ActionMenuMode::Context {
+            context: ActionContext::Player,
+            page: 0,
+        };
+        action_ui.context_depth = Some(state.game.depth);
         return;
     }
-    let Some(action) = pointer_action_at_cell(&state, cell) else {
+    let Some(target) = dungeon_pos_at_cell(cell) else {
         return;
     };
-    match action {
-        PointerAction::Key(command) => {
-            injected.0 = Some(command);
-        }
-        PointerAction::Travel(destination) => {
-            state.game.start_travel(destination);
-        }
-        PointerAction::OptionRow(index) => apply_option_pointer(&mut state, index),
-    }
+    action_ui.mode = ActionMenuMode::Context {
+        context: ActionContext::Tile {
+            target,
+            displayed_glyph: state.game.glyph_at(target),
+        },
+        page: 0,
+    };
+    action_ui.context_depth = Some(state.game.depth);
 }
 
 fn advance_pointer_travel(
     time: Res<Time>,
     mut cadence: ResMut<PointerTravelCadence>,
     mut state: ResMut<State>,
-    dock_ui: Res<DockUi>,
-    dock_press: Res<DockPress>,
+    action_ui: Res<ActionUi>,
+    action_press: Res<ActionPress>,
 ) {
     if !state.game.is_traveling() {
         if cadence.active {
@@ -2901,8 +3152,8 @@ fn advance_pointer_travel(
         }
         return;
     }
-    if dock_press.armed.is_some()
-        || dock_ui.mode != DockMode::Gameplay
+    if action_press.armed.is_some()
+        || action_ui.mode != ActionMenuMode::Closed
         || state.pending.is_some()
         || state.modal.is_some()
         || state.game.end != mrzavec::game::EndState::Playing
@@ -2928,20 +3179,17 @@ fn keyboard(
     time: Res<Time>,
     mut movement_repeat: ResMut<MovementRepeat>,
     mut injected: ResMut<InjectedInput>,
-    mut dock_ui: ResMut<DockUi>,
+    mut action_ui: ResMut<ActionUi>,
     mut state: ResMut<State>,
     mut app_exit: MessageWriter<AppExit>,
 ) {
-    let injected_input = injected.0.take();
-    if matches!(
-        dock_ui.mode,
-        DockMode::ContextActions { .. } | DockMode::Categories { .. } | DockMode::Category { .. }
-    ) {
+    if action_ui.mode != ActionMenuMode::Closed {
         if keys.just_pressed(KeyCode::Escape) {
-            dock_ui.mode = DockMode::Gameplay;
+            back_action_menu(&mut action_ui);
         }
         return;
     }
+    let injected_input = injected.0.take();
     let space_pressed = keys.just_pressed(KeyCode::Space) || injected_input == Some(' ');
     let escape_pressed = keys.just_pressed(KeyCode::Escape) || injected_input == Some('\u{1b}');
     let shifted = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -5760,10 +6008,12 @@ mod tests {
 
     fn sample_layout_changes(
         screen: Res<ScreenLayout>,
-        dock_ui: Res<DockUi>,
+        action_ui: Res<ActionUi>,
         mut samples: ResMut<LayoutChangeSamples>,
     ) {
-        samples.0.push((screen.is_changed(), dock_ui.is_changed()));
+        samples
+            .0
+            .push((screen.is_changed(), action_ui.is_changed()));
     }
 
     fn render_test_app(initial_state: State) -> App {
@@ -5789,130 +6039,10 @@ mod tests {
         app.insert_resource(Time::<()>::default());
         app.insert_resource(MovementRepeat::default());
         app.insert_resource(InjectedInput::default());
-        app.insert_resource(DockUi::default());
+        app.insert_resource(ActionUi::default());
         app.add_message::<AppExit>();
         app.add_systems(Update, keyboard);
         app
-    }
-
-    fn dock_input_app(initial_state: State) -> App {
-        let mut app = App::new();
-        app.insert_resource(initial_state);
-        app.insert_resource(ButtonInput::<KeyCode>::default());
-        app.insert_resource(ButtonInput::<MouseButton>::default());
-        app.insert_resource(Touches::default());
-        app.insert_resource(Time::<()>::default());
-        app.insert_resource(MovementRepeat::default());
-        app.insert_resource(PointerTravelCadence::default());
-        app.insert_resource(InjectedInput::default());
-        app.insert_resource(DockUi::default());
-        app.insert_resource(DockPress::default());
-        app.add_message::<AppExit>();
-        app.world_mut().spawn((game_window(), PrimaryWindow));
-        app.add_systems(Update, (dock_input, keyboard).chain());
-        app
-    }
-
-    fn spawn_test_dock_button(app: &mut App, action: DockAction) -> Entity {
-        app.world_mut()
-            .spawn((
-                Button,
-                DockButton {
-                    action,
-                    tone: DockButtonTone::Normal,
-                },
-                Interaction::None,
-                ComputedNode {
-                    size: Vec2::new(100.0, DOCK_BUTTON_HEIGHT),
-                    ..default()
-                },
-                UiGlobalTransform::from_xy(50.0, DOCK_BUTTON_HEIGHT / 2.0),
-                BackgroundColor(DOCK_BUTTON_COLOR),
-                BorderColor::all(DOCK_BORDER_COLOR),
-            ))
-            .id()
-    }
-
-    fn set_test_cursor(app: &mut App, position: Vec2) {
-        let mut windows = app
-            .world_mut()
-            .query_filtered::<&mut Window, With<PrimaryWindow>>();
-        windows
-            .single_mut(app.world_mut())
-            .expect("test app has one primary window")
-            .set_physical_cursor_position(Some(position.as_dvec2()));
-    }
-
-    fn arm_test_dock_button(app: &mut App, entity: Entity) {
-        set_test_cursor(app, Vec2::new(50.0, DOCK_BUTTON_HEIGHT / 2.0));
-        *app.world_mut()
-            .entity_mut(entity)
-            .get_mut::<Interaction>()
-            .expect("test dock button has interaction") = Interaction::Pressed;
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
-        app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .clear();
-    }
-
-    fn release_test_dock_button(app: &mut App, entity: Entity) {
-        set_test_cursor(app, Vec2::new(50.0, DOCK_BUTTON_HEIGHT / 2.0));
-        *app.world_mut()
-            .entity_mut(entity)
-            .get_mut::<Interaction>()
-            .expect("test dock button has interaction") = Interaction::Hovered;
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .release(MouseButton::Left);
-        app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .clear();
-    }
-
-    fn pointer_keyboard_app(initial_state: State) -> App {
-        let mut app = App::new();
-        app.insert_resource(initial_state);
-        app.insert_resource(ButtonInput::<KeyCode>::default());
-        app.insert_resource(ButtonInput::<MouseButton>::default());
-        app.insert_resource(Touches::default());
-        app.insert_resource(Time::<()>::default());
-        app.insert_resource(MovementRepeat::default());
-        app.insert_resource(PointerTravelCadence::default());
-        app.insert_resource(InjectedInput::default());
-        app.insert_resource(DockUi::default());
-        app.insert_resource(DockPress::default());
-        let mut screen = ScreenLayout::default();
-        screen.terminal.origin = Vec2::new(12.0, 30.0);
-        app.insert_resource(screen);
-        app.add_message::<AppExit>();
-        app.world_mut().spawn((game_window(), PrimaryWindow));
-        app.add_systems(Update, (pointer_input, keyboard).chain());
-        app
-    }
-
-    fn click_cell(app: &mut App, cell: PointerCell) {
-        let layout = app.world().resource::<ScreenLayout>().terminal;
-        let position = (layout.origin
-            + Vec2::new(
-                CELL_W * layout.scale * (cell.column as f32 + 0.5),
-                CELL_H * layout.scale * (cell.row as f32 + 0.5),
-            ))
-        .as_dvec2();
-        let mut windows = app
-            .world_mut()
-            .query_filtered::<&mut Window, With<PrimaryWindow>>();
-        windows
-            .single_mut(app.world_mut())
-            .expect("test app has one primary window")
-            .set_physical_cursor_position(Some(position));
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
-        app.update();
     }
 
     fn press_keys(app: &mut App, keys_to_press: &[KeyCode]) {
@@ -6037,7 +6167,7 @@ mod tests {
     fn screen_layout_skips_idle_and_cursor_updates_but_reacts_to_resize() {
         let mut app = App::new();
         app.insert_resource(state(90_062));
-        app.insert_resource(DockUi::default());
+        app.insert_resource(ActionUi::default());
         app.insert_resource(ScreenLayout::default());
         app.insert_resource(LayoutCalculationSamples::default());
         app.insert_resource(LayoutChangeSamples::default());
@@ -6054,7 +6184,7 @@ mod tests {
         assert_eq!(
             app.world().resource::<LayoutChangeSamples>().0[1],
             (false, false),
-            "an idle update must not rewrite layout or dock state"
+            "an idle update must not rewrite layout or action-sheet state"
         );
         assert_eq!(app.world().resource::<LayoutCalculationSamples>().0, 1);
 
@@ -6074,7 +6204,7 @@ mod tests {
         assert_eq!(
             app.world().resource::<LayoutChangeSamples>().0[2],
             (false, false),
-            "cursor movement must not rewrite layout or dock state"
+            "cursor movement must not rewrite layout or action-sheet state"
         );
 
         let mut windows = app
@@ -6167,8 +6297,8 @@ mod tests {
         app.insert_resource(initial);
         app.insert_resource(Time::<()>::default());
         app.insert_resource(PointerTravelCadence::default());
-        app.insert_resource(DockUi::default());
-        app.insert_resource(DockPress::default());
+        app.insert_resource(ActionUi::default());
+        app.insert_resource(ActionPress::default());
         app.add_systems(Update, advance_pointer_travel);
 
         app.update();
@@ -6205,1354 +6335,1694 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pointer_travel_still_advances_with_reactive_updates() {
-        let initial = state(90_063);
-        let starting_turn = initial.game.turn;
-        let target = seen_passable_neighbor(&initial.game);
-        let target_cell = PointerCell {
-            column: target.x as usize,
-            row: DUNGEON_FIRST_ROW + target.y as usize - 1,
-        };
-        let mut app = pointer_keyboard_app(initial);
-        app.add_systems(Update, advance_pointer_travel.after(keyboard));
+    fn player_context() -> ActionContext {
+        ActionContext::Player
+    }
 
-        click_cell(&mut app, target_cell);
+    fn context_mode(context: ActionContext) -> ActionMenuMode {
+        ActionMenuMode::Context { context, page: 0 }
+    }
 
-        let state = app.world().resource::<State>();
-        assert_eq!(state.game.player.pos, target);
-        assert!(state.game.turn > starting_turn);
-        assert!(!state.game.is_traveling());
-        assert!(!app.world().resource::<PointerTravelCadence>().active);
+    fn contains_action(specs: &[ActionSpec], action: TouchAction) -> bool {
+        specs.iter().any(|spec| spec.action == action)
+    }
+
+    fn action_commands(specs: &[ActionSpec]) -> Vec<char> {
+        specs
+            .iter()
+            .filter_map(|spec| match spec.action {
+                TouchAction::Command(command) => Some(command),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn seen_cardinal_neighbor(game: &Game) -> Pos {
+        let player = game.player.pos;
+        [
+            Direction::Left,
+            Direction::Down,
+            Direction::Up,
+            Direction::Right,
+        ]
+        .into_iter()
+        .map(|direction| {
+            let (dx, dy) = direction.delta();
+            player.offset(dx, dy)
+        })
+        .find(|position| game.pointer_tile_view(*position).known_passable)
+        .expect("the starting room has a remembered cardinal neighbor")
+    }
+
+    fn deferred_test_app(
+        initial_state: State,
+        injected: InjectedInput,
+        deferred: DeferredTargetInput,
+    ) -> App {
+        let mut app = App::new();
+        app.insert_resource(initial_state);
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(Time::<()>::default());
+        app.insert_resource(MovementRepeat::default());
+        app.insert_resource(injected);
+        app.insert_resource(deferred);
+        app.insert_resource(ActionUi::default());
+        app.add_message::<AppExit>();
+        app.add_message::<RequestRedraw>();
+        app.add_systems(Update, (keyboard, advance_deferred_input).chain());
+        app
+    }
+
+    fn pointer_context_app(initial_state: State) -> App {
+        let mut app = App::new();
+        app.insert_resource(initial_state);
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        app.insert_resource(Touches::default());
+        app.insert_resource(ActionUi::default());
+        app.insert_resource(ScreenLayout {
+            viewport_size: Vec2::new(984.0, 744.0),
+            terminal: calculate_terminal_layout(Vec2::new(984.0, 744.0)),
+            action_sheet: None,
+        });
+        app.world_mut().spawn((game_window(), PrimaryWindow));
+        app.add_systems(Update, pointer_input);
+        app
+    }
+
+    fn sheet_pointer_app(initial_state: State, action_sheet: ActionSheetLayout) -> App {
+        let mut app = App::new();
+        app.insert_resource(initial_state);
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        app.insert_resource(Touches::default());
+        app.insert_resource(ActionUi {
+            mode: context_mode(player_context()),
+            ..default()
+        });
+        app.insert_resource(ActionPress::default());
+        app.insert_resource(InjectedInput::default());
+        app.insert_resource(DeferredTargetInput::default());
+        app.insert_resource(ScreenLayout {
+            viewport_size: Vec2::new(984.0, 744.0),
+            terminal: calculate_terminal_layout(Vec2::new(984.0, 744.0)),
+            action_sheet: Some(action_sheet),
+        });
+        app.world_mut().spawn((game_window(), PrimaryWindow));
+        app.add_systems(Update, (action_input, pointer_input).chain());
+        app
+    }
+
+    fn press_pointer_at(app: &mut App, position: Vec2) {
+        let mut windows = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<PrimaryWindow>>();
+        windows
+            .single_mut(app.world_mut())
+            .expect("one primary test window")
+            .set_physical_cursor_position(Some(position.as_dvec2()));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+    }
+
+    fn action_button_app(action: TouchAction) -> (App, Entity) {
+        let mut app = App::new();
+        app.insert_resource(state(910_009));
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        app.insert_resource(Touches::default());
+        app.insert_resource(ActionUi::default());
+        app.insert_resource(ActionPress::default());
+        app.insert_resource(InjectedInput::default());
+        app.insert_resource(DeferredTargetInput::default());
+        app.insert_resource(ScreenLayout::default());
+        app.world_mut().spawn((game_window(), PrimaryWindow));
+        let entity = app
+            .world_mut()
+            .spawn((
+                Button,
+                ActionButton {
+                    action,
+                    tone: ActionTone::Normal,
+                },
+                Interaction::None,
+                ComputedNode {
+                    size: Vec2::new(100.0, ACTION_BUTTON_HEIGHT),
+                    ..default()
+                },
+                UiGlobalTransform::from_xy(50.0, ACTION_BUTTON_HEIGHT / 2.0),
+                BackgroundColor(ACTION_BUTTON_COLOR),
+                BorderColor::all(ACTION_BORDER_COLOR),
+            ))
+            .id();
+        app.add_systems(Update, action_input);
+        (app, entity)
+    }
+
+    fn set_test_button_cursor(app: &mut App, position: Vec2) {
+        let mut windows = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<PrimaryWindow>>();
+        windows
+            .single_mut(app.world_mut())
+            .expect("one primary test window")
+            .set_physical_cursor_position(Some(position.as_dvec2()));
+    }
+
+    fn tap_terminal_cell(app: &mut App, cell: PointerCell) {
+        let terminal = app.world().resource::<ScreenLayout>().terminal;
+        let position = terminal.origin
+            + Vec2::new(
+                (cell.column as f32 + 0.5) * CELL_W * terminal.scale,
+                (cell.row as f32 + 0.5) * CELL_H * terminal.scale,
+            );
+        let mut windows = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<PrimaryWindow>>();
+        windows
+            .single_mut(app.world_mut())
+            .expect("one primary test window")
+            .set_physical_cursor_position(Some(position.as_dvec2()));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
     }
 
     #[test]
-    fn responsive_terminal_geometry_and_pointer_mapping_share_one_transform() {
-        for window_size in [
+    fn tapping_the_player_opens_player_actions_without_executing_a_turn() {
+        let initial = state(91_000);
+        let player = initial.game.player.pos;
+        let turn = initial.game.turn;
+        let mut app = pointer_context_app(initial);
+        tap_terminal_cell(
+            &mut app,
+            PointerCell {
+                column: player.x as usize,
+                row: DUNGEON_FIRST_ROW + player.y as usize - 1,
+            },
+        );
+        assert_eq!(
+            app.world().resource::<ActionUi>().mode,
+            context_mode(ActionContext::Player)
+        );
+        assert_eq!(app.world().resource::<State>().game.turn, turn);
+    }
+
+    #[test]
+    fn tapping_the_status_row_opens_the_same_player_actions() {
+        let mut app = pointer_context_app(state(910_001));
+        tap_terminal_cell(
+            &mut app,
+            PointerCell {
+                column: DISPLAY_WIDTH - 1,
+                row: STATUS_ROW,
+            },
+        );
+        assert_eq!(
+            app.world().resource::<ActionUi>().mode,
+            context_mode(ActionContext::Player)
+        );
+    }
+
+    #[test]
+    fn tapping_another_dungeon_cell_opens_an_exact_tile_context() {
+        let initial = state(910_002);
+        let target = seen_passable_neighbor(&initial.game);
+        let glyph = initial.game.glyph_at(target);
+        let mut app = pointer_context_app(initial);
+        tap_terminal_cell(
+            &mut app,
+            PointerCell {
+                column: target.x as usize,
+                row: DUNGEON_FIRST_ROW + target.y as usize - 1,
+            },
+        );
+        assert_eq!(
+            app.world().resource::<ActionUi>().mode,
+            context_mode(ActionContext::Tile {
+                target,
+                displayed_glyph: glyph,
+            })
+        );
+    }
+
+    #[test]
+    fn tapping_during_travel_cancels_it_and_opens_the_new_context_on_the_same_tap() {
+        let mut initial = state(910_003);
+        let destination = seen_travel_target(&initial.game, 2).expect("known travel target");
+        assert!(initial.game.start_travel(destination));
+        let target = seen_passable_neighbor(&initial.game);
+        let glyph = initial.game.glyph_at(target);
+        let mut app = pointer_context_app(initial);
+        app.insert_resource(Time::<()>::default());
+        app.insert_resource(PointerTravelCadence {
+            active: true,
+            remaining: POINTER_TRAVEL_INTERVAL,
+        });
+        app.insert_resource(ActionPress::default());
+        app.insert_resource(WinitSettings {
+            focused_mode: UpdateMode::reactive(POINTER_TRAVEL_INTERVAL),
+            unfocused_mode: UpdateMode::reactive_low_power(POINTER_TRAVEL_INTERVAL),
+        });
+        app.add_systems(
+            Update,
+            (advance_pointer_travel, sync_performance_winit_settings)
+                .chain()
+                .after(pointer_input),
+        );
+        tap_terminal_cell(
+            &mut app,
+            PointerCell {
+                column: target.x as usize,
+                row: DUNGEON_FIRST_ROW + target.y as usize - 1,
+            },
+        );
+        assert!(!app.world().resource::<State>().game.is_traveling());
+        assert!(!app.world().resource::<PointerTravelCadence>().active);
+        assert_eq!(
+            app.world().resource::<WinitSettings>().focused_mode,
+            UpdateMode::reactive(MOVEMENT_REPEAT_INTERVAL)
+        );
+        assert_eq!(
+            app.world().resource::<WinitSettings>().unfocused_mode,
+            UpdateMode::reactive_low_power(MOVEMENT_REPEAT_INTERVAL)
+        );
+        assert_eq!(
+            app.world().resource::<ActionUi>().mode,
+            context_mode(ActionContext::Tile {
+                target,
+                displayed_glyph: glyph,
+            })
+        );
+    }
+
+    #[test]
+    fn tapping_outside_a_sheet_closes_without_retargeting_the_map() {
+        let initial = state(910_004);
+        let turn = initial.game.turn;
+        let sheet = calculate_screen_layout(
             Vec2::new(984.0, 744.0),
-            Vec2::new(1366.0, 768.0),
+            &initial,
+            context_mode(player_context()),
+        )
+        .action_sheet
+        .unwrap();
+        let mut app = sheet_pointer_app(initial, sheet);
+        press_pointer_at(&mut app, Vec2::new(1.0, 1.0));
+        assert_eq!(
+            app.world().resource::<ActionUi>().mode,
+            ActionMenuMode::Closed
+        );
+        assert_eq!(app.world().resource::<State>().game.turn, turn);
+    }
+
+    #[test]
+    fn tapping_unused_panel_space_does_not_close_or_retarget() {
+        let initial = state(910_005);
+        let sheet = calculate_screen_layout(
+            Vec2::new(984.0, 744.0),
+            &initial,
+            context_mode(player_context()),
+        )
+        .action_sheet
+        .unwrap();
+        let inside = Vec2::new(sheet.left + 2.0, sheet.top + 2.0);
+        let mut app = sheet_pointer_app(initial, sheet);
+        press_pointer_at(&mut app, inside);
+        assert_eq!(
+            app.world().resource::<ActionUi>().mode,
+            context_mode(player_context())
+        );
+    }
+
+    #[test]
+    fn tapping_outside_a_prompt_injects_escape_through_the_keyboard_path() {
+        let mut initial = state(910_006);
+        initial.pending = Some(Pending::QuitConfirm);
+        initial.modal = Some(Modal::inline_prompt("quit?"));
+        let sheet =
+            calculate_screen_layout(Vec2::new(984.0, 744.0), &initial, ActionMenuMode::Closed)
+                .action_sheet
+                .unwrap();
+        let mut app = sheet_pointer_app(initial, sheet);
+        press_pointer_at(&mut app, Vec2::new(1.0, 1.0));
+        assert_eq!(app.world().resource::<InjectedInput>().0, Some('\u{1b}'));
+    }
+
+    #[test]
+    fn tapping_outside_a_prompt_never_overwrites_queued_input() {
+        let mut initial = state(910_061);
+        initial.pending = Some(Pending::QuitConfirm);
+        initial.modal = Some(Modal::inline_prompt("quit?"));
+        let sheet =
+            calculate_screen_layout(Vec2::new(984.0, 744.0), &initial, ActionMenuMode::Closed)
+                .action_sheet
+                .unwrap();
+        let mut app = sheet_pointer_app(initial, sheet);
+        app.world_mut().resource_mut::<InjectedInput>().0 = Some('e');
+        press_pointer_at(&mut app, Vec2::new(1.0, 1.0));
+        assert_eq!(app.world().resource::<InjectedInput>().0, Some('e'));
+    }
+
+    #[test]
+    fn direction_prompts_accept_map_relative_taps_outside_the_sheet() {
+        let mut initial = state(910_007);
+        initial.pending = Some(Pending::MoveDirection);
+        initial.modal = Some(Modal::inline_prompt("direction?"));
+        let target = Pos::new(
+            if initial.game.player.pos.x == 0 {
+                DISPLAY_WIDTH as i32 - 1
+            } else {
+                0
+            },
+            1,
+        );
+        let expected = direction_text(initial.game.player.pos, target)
+            .map(|(direction, _)| direction)
+            .unwrap();
+        let screen =
+            calculate_screen_layout(Vec2::new(984.0, 744.0), &initial, ActionMenuMode::Closed);
+        let terminal = screen.terminal;
+        let sheet = screen.action_sheet.unwrap();
+        let position = terminal.origin
+            + Vec2::new(
+                (target.x as f32 + 0.5) * CELL_W * terminal.scale,
+                (DUNGEON_FIRST_ROW as f32 + 0.5) * CELL_H * terminal.scale,
+            );
+        assert!(position.y < sheet.top);
+        let mut app = sheet_pointer_app(initial, sheet);
+        press_pointer_at(&mut app, position);
+        assert_eq!(app.world().resource::<InjectedInput>().0, Some(expected));
+    }
+
+    #[test]
+    fn glyph_identification_prompts_accept_the_rendered_map_glyph() {
+        let mut initial = state(910_008);
+        initial.pending = Some(Pending::IdentifyGlyph);
+        initial.modal = Some(Modal::inline_prompt("glyph?"));
+        let target = Pos::new(0, 1);
+        let expected = initial.game.glyph_at(target);
+        let screen =
+            calculate_screen_layout(Vec2::new(984.0, 744.0), &initial, ActionMenuMode::Closed);
+        let terminal = screen.terminal;
+        let sheet = screen.action_sheet.unwrap();
+        let position = terminal.origin
+            + Vec2::new(
+                (target.x as f32 + 0.5) * CELL_W * terminal.scale,
+                (DUNGEON_FIRST_ROW as f32 + 0.5) * CELL_H * terminal.scale,
+            );
+        assert!(position.y < sheet.top);
+        let mut app = sheet_pointer_app(initial, sheet);
+        press_pointer_at(&mut app, position);
+        assert_eq!(app.world().resource::<InjectedInput>().0, Some(expected));
+    }
+
+    #[test]
+    fn dragging_away_cancels_a_pressed_action_even_if_release_returns_inside() {
+        let (mut app, entity) = action_button_app(TouchAction::Command('.'));
+        set_test_button_cursor(&mut app, Vec2::new(50.0, ACTION_BUTTON_HEIGHT / 2.0));
+        *app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<Interaction>()
+            .unwrap() = Interaction::Pressed;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+
+        set_test_button_cursor(&mut app, Vec2::new(200.0, 200.0));
+        app.update();
+        set_test_button_cursor(&mut app, Vec2::new(50.0, ACTION_BUTTON_HEIGHT / 2.0));
+        *app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<Interaction>()
+            .unwrap() = Interaction::Hovered;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+        assert!(app.world().resource::<InjectedInput>().0.is_none());
+        assert!(app.world().resource::<ActionPress>().armed.is_none());
+    }
+
+    #[test]
+    fn a_second_pointer_cannot_replace_the_armed_action() {
+        let mut press = ActionPress::default();
+        let first = ArmedActionButton {
+            entity: Entity::from_bits(1),
+            action: TouchAction::Command('.'),
+            pointer: ActionPointer::Mouse,
+            canceled: false,
+        };
+        let second = ArmedActionButton {
+            entity: Entity::from_bits(2),
+            action: TouchAction::Command('s'),
+            pointer: ActionPointer::Touch(7),
+            canceled: false,
+        };
+        assert!(press.try_arm(first));
+        assert!(!press.try_arm(second));
+        assert_eq!(press.armed, Some(first));
+    }
+
+    #[test]
+    fn navigation_button_activation_does_not_mark_simulation_state_changed() {
+        let (mut app, entity) = action_button_app(TouchAction::OpenAllCommands);
+        let depth = app.world().resource::<State>().game.depth;
+        {
+            let mut ui = app.world_mut().resource_mut::<ActionUi>();
+            ui.mode = context_mode(player_context());
+            ui.context_depth = Some(depth);
+        }
+        app.insert_resource(StateChangeSamples::default());
+        app.add_systems(Update, sample_state_changes.after(action_input));
+        app.update();
+        app.world_mut()
+            .resource_mut::<StateChangeSamples>()
+            .0
+            .clear();
+
+        set_test_button_cursor(&mut app, Vec2::new(50.0, ACTION_BUTTON_HEIGHT / 2.0));
+        *app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<Interaction>()
+            .unwrap() = Interaction::Pressed;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+
+        *app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<Interaction>()
+            .unwrap() = Interaction::Hovered;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<ActionUi>().mode,
+            ActionMenuMode::CommandCategories {
+                context: player_context(),
+                page: 0,
+            }
+        );
+        assert_eq!(
+            app.world().resource::<StateChangeSamples>().0,
+            vec![false, false]
+        );
+    }
+
+    #[test]
+    fn terminal_uses_the_full_mobile_viewport_without_a_reserved_footer() {
+        let window = Vec2::new(400.0, 800.0);
+        let layout = calculate_terminal_layout(window);
+        assert_eq!(layout.origin.y, (window.y - layout.rendered_size.y) / 2.0);
+        assert!(layout.origin.y + layout.rendered_size.y <= window.y);
+    }
+
+    #[test]
+    fn terminal_uses_the_full_short_desktop_viewport_without_a_reserved_footer() {
+        let window = Vec2::new(1000.0, 400.0);
+        let layout = calculate_terminal_layout(window);
+        assert_eq!(layout.origin.y, (window.y - layout.rendered_size.y) / 2.0);
+        assert!((layout.scale - (400.0 / (CELL_H * DISPLAY_HEIGHT as f32))).abs() < 0.001);
+    }
+
+    #[test]
+    fn opening_a_player_sheet_never_rescales_or_recenters_the_terminal() {
+        let state = state(91_001);
+        let window = Vec2::new(400.0, 800.0);
+        let closed = calculate_screen_layout(window, &state, ActionMenuMode::Closed);
+        let open = calculate_screen_layout(window, &state, context_mode(player_context()));
+        assert_eq!(closed.terminal, open.terminal);
+        assert!(open.action_sheet.is_some());
+    }
+
+    #[test]
+    fn opening_a_tile_sheet_never_rescales_or_recenters_the_terminal() {
+        let state = state(91_002);
+        let target = seen_passable_neighbor(&state.game);
+        let context = ActionContext::Tile {
+            target,
+            displayed_glyph: state.game.glyph_at(target),
+        };
+        let window = Vec2::new(1366.0, 768.0);
+        let closed = calculate_screen_layout(window, &state, ActionMenuMode::Closed);
+        let open = calculate_screen_layout(window, &state, context_mode(context));
+        assert_eq!(closed.terminal, open.terminal);
+    }
+
+    #[test]
+    fn action_sheet_height_is_capped_at_half_the_viewport() {
+        let state = state(91_003);
+        for window in [
+            Vec2::new(320.0, 480.0),
             Vec2::new(400.0, 800.0),
+            Vec2::new(1000.0, 400.0),
         ] {
-            let dock_height = dock_height(1);
-            let layout = calculate_terminal_layout(window_size, dock_height);
-            let position = layout.origin
-                + Vec2::new(CELL_W * layout.scale * 17.5, CELL_H * layout.scale * 9.5);
-            assert_eq!(
-                pointer_cell(position, &layout),
-                Some(PointerCell { column: 17, row: 9 })
+            let layout = calculate_screen_layout(window, &state, context_mode(player_context()));
+            assert!(layout.action_sheet.unwrap().height <= window.y * ACTION_MAX_HEIGHT_FRACTION);
+        }
+    }
+
+    #[test]
+    fn tile_sheets_are_placed_opposite_the_selected_cell() {
+        let state = state(910_031);
+        let window = Vec2::new(400.0, 800.0);
+        for target in [Pos::new(40, 1), Pos::new(40, 22)] {
+            let layout = calculate_screen_layout(
+                window,
+                &state,
+                context_mode(ActionContext::Tile {
+                    target,
+                    displayed_glyph: state.game.glyph_at(target),
+                }),
             );
-            assert_eq!(
-                pointer_cell(layout.origin, &layout),
-                Some(PointerCell { column: 0, row: 0 })
-            );
-            assert_eq!(
-                pointer_cell(
-                    layout.origin + layout.rendered_size - Vec2::splat(0.01),
-                    &layout,
-                ),
-                Some(PointerCell {
-                    column: DISPLAY_WIDTH - 1,
-                    row: DISPLAY_HEIGHT - 1,
-                })
-            );
-            assert_eq!(
-                pointer_cell(layout.origin - Vec2::new(0.1, 0.0), &layout),
-                None
-            );
-            assert_eq!(
-                pointer_cell(layout.origin - Vec2::new(0.0, 0.1), &layout),
-                None
-            );
-            assert_eq!(
-                pointer_cell(
-                    layout.origin + Vec2::new(layout.rendered_size.x + 0.1, 0.0),
-                    &layout,
-                ),
-                None
-            );
-            assert_eq!(
-                pointer_cell(
-                    layout.origin + Vec2::new(0.0, layout.rendered_size.y + 0.1),
-                    &layout,
-                ),
-                None
-            );
+            let sheet = layout.action_sheet.unwrap();
+            let selected = sheet.selected_cell.unwrap();
+            let cell_top =
+                layout.terminal.origin.y + selected.row as f32 * CELL_H * layout.terminal.scale;
+            let cell_bottom = cell_top + CELL_H * layout.terminal.scale;
             assert!(
-                layout.origin.y + layout.rendered_size.y
-                    <= window_size.y - dock_height + f32::EPSILON
+                cell_bottom <= sheet.top || cell_top >= sheet.top + sheet.height,
+                "sheet {:?} covers selected cell {target:?} at {cell_top}..{cell_bottom}",
+                sheet
             );
         }
+    }
 
-        let layout = calculate_terminal_layout(Vec2::new(400.0, 800.0), dock_height(1));
-        assert!((layout.scale - (400.0 / 960.0)).abs() < 0.001);
+    #[test]
+    fn narrow_action_sheets_use_one_column() {
+        assert_eq!(action_sheet_columns(320.0), 1);
+    }
+
+    #[test]
+    fn practical_action_sheets_use_two_columns() {
+        assert_eq!(action_sheet_columns(400.0), 2);
+        assert_eq!(action_sheet_columns(960.0), 2);
+    }
+
+    #[test]
+    fn action_button_columns_fit_inside_the_bordered_panel() {
+        for (width, columns) in [(320.0, 1), (400.0, 2), (960.0, 2)] {
+            let inner_width = width - ACTION_GAP * 2.0 - ACTION_PANEL_BORDER_WIDTH * 2.0;
+            let occupied = action_button_width(width, columns) * columns as f32
+                + ACTION_GAP * columns.saturating_sub(1) as f32;
+            assert!(occupied <= inner_width);
+        }
+    }
+
+    #[test]
+    fn player_actions_always_include_search_wait_and_status_views() {
+        let actions = player_actions(&state(91_004));
+        let commands = action_commands(&actions);
+        for command in ['s', '.', ')', ']', '=', '@'] {
+            assert!(commands.contains(&command), "missing {command}");
+        }
+    }
+
+    #[test]
+    fn player_actions_include_inventory_commands_when_the_pack_is_not_empty() {
+        let actions = player_actions(&state(91_005));
+        let commands = action_commands(&actions);
+        for command in ['d', 'c', 'i'] {
+            assert!(commands.contains(&command), "missing {command}");
+        }
+    }
+
+    #[test]
+    fn call_is_hidden_when_the_pack_contains_only_ineligible_food() {
+        let mut state = state(910_051);
+        state
+            .game
+            .player
+            .inventory
+            .retain(|item| item.in_pack && item.kind == ItemKind::Food);
+        let commands = action_commands(&player_actions(&state));
+        assert!(commands.contains(&'d'));
+        assert!(commands.contains(&'i'));
+        assert!(!commands.contains(&'c'));
+    }
+
+    #[test]
+    fn context_navigation_exposes_one_stable_complete_command_catalog_link() {
+        let state = state(91_006);
+        let mode = context_mode(player_context());
+        let content = action_menu_specs(&state, mode);
+        let navigation = action_navigation_specs(&state, mode, 10);
+        assert!(!contains_action(&content, TouchAction::OpenAllCommands));
         assert_eq!(
-            pointer_cell(Vec2::new(200.0, 799.0), &layout),
-            None,
-            "dock coordinates never map to terminal cells"
+            navigation
+                .iter()
+                .filter(|spec| spec.action == TouchAction::OpenAllCommands)
+                .count(),
+            1
         );
+    }
 
-        let mut scaled = game_window();
-        scaled
-            .resolution
-            .set_scale_factor_and_apply_to_physical_size(2.0);
-        let logical = Vec2::new(17.5 * CELL_W, 9.5 * CELL_H);
-        scaled.set_physical_cursor_position(Some(logical.as_dvec2() * 2.0));
-        assert_eq!(scaled.cursor_position(), Some(logical));
+    #[test]
+    fn player_actions_offer_pickup_only_when_an_item_is_underfoot() {
+        let mut state = state(91_007);
+        assert!(!action_commands(&player_actions(&state)).contains(&','));
+        let id = state.game.next_id;
+        let mut item = pack_item(id, ItemKind::Food, 0, 'z');
+        item.in_pack = false;
+        item.pos = Some(state.game.player.pos);
+        state.game.floor_items.push(item);
+        assert!(action_commands(&player_actions(&state)).contains(&','));
+    }
+
+    #[test]
+    fn tile_actions_offer_exact_destination_travel_for_known_tiles() {
+        let state = state(91_008);
+        let target = seen_passable_neighbor(&state.game);
+        let actions = tile_actions(&state, target, state.game.glyph_at(target));
+        assert!(contains_action(&actions, TouchAction::TravelTo(target)));
+    }
+
+    #[test]
+    fn travel_availability_and_start_share_the_same_route_validation() {
+        let state = state(910_081);
+        for (target, _) in state.game.dungeon.map.iter() {
+            let expected = state.game.can_travel_to(target);
+            let mut game = state.game.clone();
+            assert_eq!(game.start_travel(target), expected, "target {target:?}");
+        }
+    }
+
+    #[test]
+    fn tile_actions_do_not_offer_travel_for_unseen_tiles() {
+        let state = state(91_009);
+        let target = state
+            .game
+            .dungeon
+            .map
+            .iter()
+            .find_map(|(pos, cell)| (!cell.seen).then_some(pos))
+            .expect("generated dungeon has unseen tiles");
+        let actions = tile_actions(&state, target, state.game.glyph_at(target));
+        assert!(!contains_action(&actions, TouchAction::TravelTo(target)));
+    }
+
+    #[test]
+    fn hidden_trap_state_does_not_change_adjacent_tile_actions() {
+        let mut state = state(910_091);
+        let target = seen_passable_neighbor(&state.game);
+        let before = tile_actions(&state, target, state.game.glyph_at(target));
+        state.game.dungeon.map.get_mut(target).unwrap().trap = Some(mrzavec::map::Trap::Arrow);
+        let after = tile_actions(&state, target, state.game.glyph_at(target));
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn hidden_secret_door_and_invisible_monster_state_do_not_change_tile_actions() {
+        let mut state = state(910_092);
+        let target = state
+            .game
+            .dungeon
+            .map
+            .iter()
+            .find_map(|(pos, cell)| (!cell.seen).then_some(pos))
+            .expect("generated dungeon has unseen tiles");
+        let before = tile_actions(&state, target, state.game.glyph_at(target));
+        state.game.dungeon.map.get_mut(target).unwrap().terrain = mrzavec::map::Terrain::SecretDoor;
+        let mut monster = mrzavec::monster::create(
+            state.game.next_id,
+            0,
+            target,
+            state.game.depth,
+            &mut state.game.rng,
+        );
+        monster.flags |= mrzavec::monster::INVISIBLE;
+        state.game.monsters.push(monster);
+        let after = tile_actions(&state, target, state.game.glyph_at(target));
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn move_without_pickup_is_only_offered_for_adjacent_known_passable_tiles() {
+        let state = state(91_010);
+        let target = seen_passable_neighbor(&state.game);
+        assert!(contains_action(
+            &tile_actions(&state, target, state.game.glyph_at(target)),
+            TouchAction::Directional {
+                command: 'm',
+                target,
+            }
+        ));
+        let remote = seen_travel_target(&state.game, 2).expect("known remote target");
+        assert!(!contains_action(
+            &tile_actions(&state, remote, state.game.glyph_at(remote)),
+            TouchAction::Directional {
+                command: 'm',
+                target: remote,
+            }
+        ));
+    }
+
+    #[test]
+    fn trap_identification_is_offered_for_any_adjacent_tile_without_reading_hidden_traps() {
+        let state = state(91_011);
+        let target = seen_passable_neighbor(&state.game);
+        assert!(contains_action(
+            &tile_actions(&state, target, state.game.glyph_at(target)),
+            TouchAction::Directional {
+                command: '^',
+                target,
+            }
+        ));
+    }
+
+    #[test]
+    fn trap_identification_is_not_offered_for_remote_tiles() {
+        let state = state(91_012);
+        let target = seen_travel_target(&state.game, 2).expect("known remote target");
+        assert!(!contains_action(
+            &tile_actions(&state, target, state.game.glyph_at(target)),
+            TouchAction::Directional {
+                command: '^',
+                target,
+            }
+        ));
+    }
+
+    #[test]
+    fn tile_identification_captures_the_displayed_glyph() {
+        let state = state(91_013);
+        let target = seen_passable_neighbor(&state.game);
+        let glyph = state.game.glyph_at(target);
+        assert!(contains_action(
+            &tile_actions(&state, target, glyph),
+            TouchAction::IdentifyDisplayedGlyph { target, glyph }
+        ));
+    }
+
+    #[test]
+    fn visible_adjacent_monsters_offer_fights_but_not_misleading_movement() {
+        let mut state = state(91_014);
+        let target = seen_cardinal_neighbor(&state.game);
+        let monster = mrzavec::monster::create(
+            state.game.next_id,
+            0,
+            target,
+            state.game.depth,
+            &mut state.game.rng,
+        );
+        state.game.monsters.push(monster);
+        let actions = tile_actions(&state, target, state.game.glyph_at(target));
+        for command in ['f', 'F'] {
+            assert!(contains_action(
+                &actions,
+                TouchAction::Directional { command, target }
+            ));
+        }
+        assert!(!contains_action(&actions, TouchAction::TravelTo(target)));
+        assert!(!contains_action(
+            &actions,
+            TouchAction::Directional {
+                command: 'm',
+                target,
+            }
+        ));
+    }
+
+    #[test]
+    fn disguised_xerocs_do_not_expose_fight_actions() {
+        let mut state = state(910_141);
+        let target = seen_cardinal_neighbor(&state.game);
+        let mut xeroc = mrzavec::monster::create(
+            state.game.next_id,
+            23,
+            target,
+            state.game.depth,
+            &mut state.game.rng,
+        );
+        xeroc.disguise = '!';
+        state.game.monsters.push(xeroc);
+
+        assert_eq!(state.game.glyph_at(target), '!');
+        assert!(!state.game.pointer_tile_view(target).visible_monster);
+        assert!(
+            !tile_actions(&state, target, '!')
+                .iter()
+                .any(|spec| matches!(
+                    spec.action,
+                    TouchAction::Directional {
+                        command: 'f' | 'F',
+                        ..
+                    }
+                ))
+        );
+    }
+
+    #[test]
+    fn tiles_without_visible_monsters_do_not_offer_fight() {
+        let state = state(91_015);
+        let target = seen_passable_neighbor(&state.game);
+        let actions = tile_actions(&state, target, state.game.glyph_at(target));
+        assert!(!actions.iter().any(|spec| matches!(
+            spec.action,
+            TouchAction::Directional {
+                command: 'f' | 'F',
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn throw_is_available_when_the_pack_has_a_throwable_item() {
+        let state = state(91_016);
+        let target = seen_passable_neighbor(&state.game);
+        assert!(contains_action(
+            &tile_actions(&state, target, state.game.glyph_at(target)),
+            TouchAction::Directional {
+                command: 't',
+                target,
+            }
+        ));
+    }
+
+    #[test]
+    fn zap_is_hidden_without_a_stick_and_appears_with_one() {
+        let mut state = state(91_017);
+        let target = seen_passable_neighbor(&state.game);
+        assert!(!contains_action(
+            &tile_actions(&state, target, state.game.glyph_at(target)),
+            TouchAction::Directional {
+                command: 'z',
+                target,
+            }
+        ));
+        let id = state.game.next_id;
+        state
+            .game
+            .player
+            .inventory
+            .push(pack_item(id, ItemKind::Stick, 0, 'z'));
+        assert!(contains_action(
+            &tile_actions(&state, target, state.game.glyph_at(target)),
+            TouchAction::Directional {
+                command: 'z',
+                target,
+            }
+        ));
+    }
+
+    #[test]
+    fn remote_directional_actions_use_the_targets_octant() {
+        let state = state(91_018);
+        let target = seen_travel_target(&state.game, 2).expect("known remote target");
+        let (direction, _) = direction_text(state.game.player.pos, target).unwrap();
+        assert!(matches!(
+            direction,
+            'h' | 'j' | 'k' | 'l' | 'y' | 'u' | 'b' | 'n'
+        ));
+    }
+
+    #[test]
+    fn all_eight_octants_inject_and_label_the_same_canonical_direction() {
+        let origin = Pos::new(40, 12);
+        for (target, expected) in [
+            (origin.offset(-4, 0), 'h'),
+            (origin.offset(0, 5), 'j'),
+            (origin.offset(0, -5), 'k'),
+            (origin.offset(4, 0), 'l'),
+            (origin.offset(-2, -5), 'y'),
+            (origin.offset(2, -5), 'u'),
+            (origin.offset(-2, 5), 'b'),
+            (origin.offset(2, 5), 'n'),
+        ] {
+            let (actual, direction) = direction_text(origin, target).unwrap();
+            assert_eq!(actual, expected);
+            let label = directional_action_label('t', origin, target);
+            assert!(
+                label.contains(direction.trim()),
+                "{label:?} must name {direction:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn urgent_action_metadata_ranks_before_normal_actions() {
+        let ranked = rank_action_commands(['s', '.', ',', 'f']);
+        let urgent_end = ranked
+            .iter()
+            .position(|ranked| ranked.importance != ActionImportance::Urgent)
+            .unwrap();
+        assert!(
+            ranked[..urgent_end]
+                .iter()
+                .all(|ranked| matches!(ranked.command, ',' | 'f'))
+        );
+        assert_eq!(action_tone(','), ActionTone::Urgent);
+        assert_eq!(action_tone('f'), ActionTone::Urgent);
+        assert_eq!(action_tone('s'), ActionTone::Normal);
+    }
+
+    #[test]
+    fn complete_catalog_reaches_every_printable_command_once() {
+        let state = state(91_019);
+        let context = player_context();
+        let mut actual = std::collections::BTreeSet::new();
+        for category in CommandCategory::ALL {
+            let mode = ActionMenuMode::CommandCategory {
+                context,
+                category,
+                page: 0,
+            };
+            actual.extend(action_commands(&action_menu_specs(&state, mode)));
+        }
+        let expected: std::collections::BTreeSet<_> = HELP_ENTRIES
+            .iter()
+            .filter_map(|entry| (entry.print && entry.command != '\0').then_some(entry.command))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn command_category_screen_contains_categories_not_commands() {
+        let state = state(91_020);
+        let specs = action_menu_specs(
+            &state,
+            ActionMenuMode::CommandCategories {
+                context: player_context(),
+                page: 0,
+            },
+        );
+        assert_eq!(specs.len(), CommandCategory::ALL.len());
+        assert!(
+            specs
+                .iter()
+                .all(|spec| matches!(spec.action, TouchAction::OpenCategory(_)))
+        );
+    }
+
+    #[test]
+    fn all_commands_preserves_the_original_context() {
+        let state = state(91_021);
+        let context = player_context();
+        let mut ui = ActionUi {
+            mode: context_mode(context),
+            ..default()
+        };
+        apply_action(
+            TouchAction::OpenAllCommands,
+            &mut ui,
+            &mut InjectedInput::default(),
+            &mut DeferredTargetInput::default(),
+            &state,
+        );
+        assert_eq!(
+            ui.mode,
+            ActionMenuMode::CommandCategories { context, page: 0 }
+        );
+    }
+
+    #[test]
+    fn back_navigation_walks_category_to_categories_to_context_to_closed() {
+        let context = player_context();
+        let mut ui = ActionUi {
+            mode: ActionMenuMode::CommandCategory {
+                context,
+                category: CommandCategory::Explore,
+                page: 0,
+            },
+            ..default()
+        };
+        back_action_menu(&mut ui);
+        assert_eq!(
+            ui.mode,
+            ActionMenuMode::CommandCategories { context, page: 0 }
+        );
+        back_action_menu(&mut ui);
+        assert_eq!(ui.mode, context_mode(context));
+        back_action_menu(&mut ui);
+        assert_eq!(ui.mode, ActionMenuMode::Closed);
+    }
+
+    #[test]
+    fn previous_and_next_navigation_change_only_the_current_page() {
+        let state = state(91_022);
+        let context = player_context();
+        let mut ui = ActionUi {
+            mode: ActionMenuMode::CommandCategories { context, page: 1 },
+            ..default()
+        };
+        let mut injected = InjectedInput::default();
+        let mut deferred = DeferredTargetInput::default();
+        apply_action(
+            TouchAction::PreviousPage,
+            &mut ui,
+            &mut injected,
+            &mut deferred,
+            &state,
+        );
+        assert_eq!(mode_page(ui.mode), 0);
+        apply_action(
+            TouchAction::NextPage,
+            &mut ui,
+            &mut injected,
+            &mut deferred,
+            &state,
+        );
+        assert_eq!(mode_page(ui.mode), 1);
+        assert!(injected.0.is_none());
+    }
+
+    #[test]
+    fn confirmation_prompts_have_touch_targets_for_both_answers_and_escape() {
+        let mut state = state(91_023);
+        state.pending = Some(Pending::QuitConfirm);
+        state.modal = Some(Modal::inline_prompt("quit?"));
+        let commands = action_commands(&modal_action_specs(&state));
+        assert_eq!(commands, vec!['y', 'n', '\u{1b}']);
+    }
+
+    #[test]
+    fn direction_prompts_have_all_eight_directions_and_escape() {
+        let mut state = state(91_024);
+        state.pending = Some(Pending::MoveDirection);
+        state.modal = Some(Modal::inline_prompt("direction?"));
+        let commands = action_commands(&modal_action_specs(&state));
+        for command in ['h', 'j', 'k', 'l', 'y', 'u', 'b', 'n', '\u{1b}'] {
+            assert!(commands.contains(&command), "missing {command:?}");
+        }
+    }
+
+    #[test]
+    fn item_choice_prompts_page_inside_the_overlay() {
+        let mut state = state(91_025);
+        state.pending = Some(Pending::PickyInventory);
+        state.modal = Some(Modal::full_screen("inventory"));
+        let window = Vec2::new(320.0, 480.0);
+        let layout = calculate_screen_layout(window, &state, ActionMenuMode::Closed);
+        let sheet = layout.action_sheet.unwrap();
+        assert_eq!(sheet.columns, 1);
+        assert!(sheet.content.len() < state.game.player.inventory.len() + 1);
+        assert!(
+            sheet
+                .navigation
+                .iter()
+                .any(|spec| spec.action == TouchAction::NextPromptPage)
+        );
+    }
+
+    #[test]
+    fn option_rows_are_semantic_touch_actions() {
+        let mut state = state(91_026);
+        state.pending = Some(Pending::Options(0));
+        state.modal = Some(Modal::full_screen(options_text(
+            &state.game,
+            Some(0),
+            None,
+            None,
+        )));
+        let (_, specs) = prompt_choice_specs(&state).unwrap();
+        assert_eq!(
+            specs.first().map(|spec| spec.action),
+            Some(TouchAction::OptionRow(0))
+        );
+    }
+
+    #[test]
+    fn prompt_overlay_takes_precedence_over_an_open_context_sheet() {
+        let mut state = state(91_027);
+        state.pending = Some(Pending::QuitConfirm);
+        state.modal = Some(Modal::inline_prompt("quit?"));
+        let layout = calculate_screen_layout(
+            Vec2::new(400.0, 800.0),
+            &state,
+            context_mode(player_context()),
+        );
+        let actions = action_commands(&layout.action_sheet.unwrap().content);
+        assert_eq!(actions, vec!['y', 'n', '\u{1b}']);
+    }
+
+    #[test]
+    fn tile_context_draws_one_sparse_selected_cell_highlight() {
+        let state = state(91_028);
+        let target = seen_passable_neighbor(&state.game);
+        let context = ActionContext::Tile {
+            target,
+            displayed_glyph: state.game.glyph_at(target),
+        };
+        let sheet = calculate_screen_layout(Vec2::new(400.0, 800.0), &state, context_mode(context))
+            .action_sheet
+            .unwrap();
+        assert_eq!(
+            sheet.selected_cell,
+            Some(PointerCell {
+                column: target.x as usize,
+                row: DUNGEON_FIRST_ROW + target.y as usize - 1,
+            })
+        );
+    }
+
+    #[test]
+    fn moving_and_closing_tile_context_keeps_highlight_entities_sparse() {
+        let state = state(910_281);
+        let first = seen_passable_neighbor(&state.game);
+        let second = state
+            .game
+            .dungeon
+            .map
+            .iter()
+            .find_map(|(pos, _)| (pos != first && pos != state.game.player.pos).then_some(pos))
+            .unwrap();
+        let screen_for = |target| {
+            calculate_screen_layout(
+                Vec2::new(400.0, 800.0),
+                &state,
+                context_mode(ActionContext::Tile {
+                    target,
+                    displayed_glyph: state.game.glyph_at(target),
+                }),
+            )
+        };
+        let mut app = App::new();
+        app.insert_resource(screen_for(first));
+        app.insert_resource(ActionPress::default());
+        app.world_mut().spawn(GameRoot);
+        app.add_systems(Update, sync_action_sheet);
+        app.update();
+        let mut highlights = app
+            .world_mut()
+            .query_filtered::<Entity, With<SelectedCellHighlight>>();
+        assert_eq!(highlights.iter(app.world()).count(), 1);
+
+        *app.world_mut().resource_mut::<ScreenLayout>() = screen_for(second);
+        app.update();
+        assert_eq!(highlights.iter(app.world()).count(), 1);
+
+        app.world_mut().resource_mut::<ScreenLayout>().action_sheet = None;
+        app.update();
+        assert_eq!(highlights.iter(app.world()).count(), 0);
+    }
+
+    #[test]
+    fn player_context_does_not_draw_a_map_highlight() {
+        let state = state(91_029);
+        let sheet = calculate_screen_layout(
+            Vec2::new(400.0, 800.0),
+            &state,
+            context_mode(player_context()),
+        )
+        .action_sheet
+        .unwrap();
+        assert_eq!(sheet.selected_cell, None);
+    }
+
+    #[test]
+    fn opening_and_paging_a_sheet_do_not_rewrite_terminal_glyphs_or_game_state() {
+        let initial = state(910_291);
+        let turn = initial.game.turn;
+        let mut app = render_test_app(initial);
+        app.insert_resource(ActionUi::default());
+        app.update();
+        {
+            let depth = app.world().resource::<State>().game.depth;
+            let mut ui = app.world_mut().resource_mut::<ActionUi>();
+            ui.mode = context_mode(ActionContext::Player);
+            ui.context_depth = Some(depth);
+        }
+        app.update();
+        assert_eq!(app.world().resource::<TerminalBuffer>().updated_glyphs, 0);
+        {
+            let mut ui = app.world_mut().resource_mut::<ActionUi>();
+            ui.mode = ActionMenuMode::Context {
+                context: ActionContext::Player,
+                page: 1,
+            };
+        }
+        app.update();
+        assert_eq!(app.world().resource::<TerminalBuffer>().updated_glyphs, 0);
+        assert_eq!(app.world().resource::<State>().game.turn, turn);
+    }
+
+    #[test]
+    fn travel_action_revalidates_and_starts_core_pointer_travel() {
+        let mut state = state(91_030);
+        let target = seen_travel_target(&state.game, 2).expect("known travel target");
+        let mut ui = ActionUi {
+            mode: context_mode(ActionContext::Tile {
+                target,
+                displayed_glyph: state.game.glyph_at(target),
+            }),
+            ..default()
+        };
+        let effect = apply_action(
+            TouchAction::TravelTo(target),
+            &mut ui,
+            &mut InjectedInput::default(),
+            &mut DeferredTargetInput::default(),
+            &state,
+        );
+        apply_action_state_effect(effect.unwrap(), &mut state);
+        assert!(state.game.is_traveling());
+        assert_eq!(ui.mode, ActionMenuMode::Closed);
+    }
+
+    #[test]
+    fn ordinary_command_actions_use_the_injected_keyboard_path() {
+        let state = state(91_031);
+        let mut ui = ActionUi {
+            mode: context_mode(player_context()),
+            ..default()
+        };
+        let mut injected = InjectedInput::default();
+        apply_action(
+            TouchAction::Command('s'),
+            &mut ui,
+            &mut injected,
+            &mut DeferredTargetInput::default(),
+            &state,
+        );
+        assert_eq!(injected.0, Some('s'));
+        assert_eq!(ui.mode, ActionMenuMode::Closed);
+    }
+
+    #[test]
+    fn action_activation_never_overwrites_a_queued_command() {
+        let state = state(910_311);
+        let target = seen_passable_neighbor(&state.game);
+        let mut injected = InjectedInput(Some('e'));
+        let mut deferred = DeferredTargetInput::default();
+
+        let mut player_ui = ActionUi {
+            mode: context_mode(player_context()),
+            context_depth: Some(state.game.depth),
+            ..default()
+        };
+        assert_eq!(
+            apply_action(
+                TouchAction::Command('s'),
+                &mut player_ui,
+                &mut injected,
+                &mut deferred,
+                &state,
+            ),
+            None
+        );
+        assert_eq!(injected.0, Some('e'));
+        assert_eq!(player_ui.mode, context_mode(player_context()));
+
+        let mut tile_ui = ActionUi {
+            mode: context_mode(ActionContext::Tile {
+                target,
+                displayed_glyph: state.game.glyph_at(target),
+            }),
+            context_depth: Some(state.game.depth),
+            ..default()
+        };
+        let tile_mode = tile_ui.mode;
+        assert_eq!(
+            apply_action(
+                TouchAction::Directional {
+                    command: 't',
+                    target,
+                },
+                &mut tile_ui,
+                &mut injected,
+                &mut deferred,
+                &state,
+            ),
+            None
+        );
+        assert_eq!(injected.0, Some('e'));
+        assert!(deferred.0.is_none());
+        assert_eq!(tile_ui.mode, tile_mode);
+    }
+
+    #[test]
+    fn deferred_fight_injects_command_then_direction_on_separate_updates() {
+        let mut state = state(91_032);
+        let target = seen_cardinal_neighbor(&state.game);
+        let monster = mrzavec::monster::create(
+            state.game.next_id,
+            0,
+            target,
+            state.game.depth,
+            &mut state.game.rng,
+        );
+        state.game.monsters.push(monster);
+        let mut injected = InjectedInput::default();
+        let mut deferred = DeferredTargetInput::default();
+        apply_action(
+            TouchAction::Directional {
+                command: 'f',
+                target,
+            },
+            &mut ActionUi {
+                mode: context_mode(ActionContext::Tile {
+                    target,
+                    displayed_glyph: 'A',
+                }),
+                ..default()
+            },
+            &mut injected,
+            &mut deferred,
+            &state,
+        );
+        let mut app = deferred_test_app(state, injected, deferred);
+        app.update();
+        assert!(matches!(
+            app.world().resource::<State>().pending,
+            Some(Pending::FightDirection(_))
+        ));
+        assert_eq!(
+            app.world()
+                .resource::<DeferredTargetInput>()
+                .0
+                .unwrap()
+                .phase,
+            DeferredPhase::WaitingForAnswer
+        );
+        app.update();
+        assert!(app.world().resource::<InjectedInput>().0.is_some());
+    }
+
+    #[test]
+    fn deferred_identify_uses_the_glyph_captured_when_the_sheet_opened() {
+        let state = state(91_033);
+        let target = seen_passable_neighbor(&state.game);
+        let glyph = state.game.glyph_at(target);
+        let mut injected = InjectedInput::default();
+        let mut deferred = DeferredTargetInput::default();
+        apply_action(
+            TouchAction::IdentifyDisplayedGlyph { target, glyph },
+            &mut ActionUi {
+                mode: context_mode(ActionContext::Tile {
+                    target,
+                    displayed_glyph: glyph,
+                }),
+                ..default()
+            },
+            &mut injected,
+            &mut deferred,
+            &state,
+        );
+        assert_eq!(
+            deferred.0.unwrap().answer,
+            DeferredAnswer::DisplayedGlyph(glyph)
+        );
+        let mut app = deferred_test_app(state, injected, deferred);
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<InjectedInput>().0, Some(glyph));
+        app.update();
+        assert!(app.world().resource::<DeferredTargetInput>().0.is_none());
+    }
+
+    #[test]
+    fn deferred_throw_waits_for_item_selection_before_injecting_direction() {
+        let state = state(91_034);
+        let target = seen_passable_neighbor(&state.game);
+        let mut injected = InjectedInput::default();
+        let mut deferred = DeferredTargetInput::default();
+        apply_action(
+            TouchAction::Directional {
+                command: 't',
+                target,
+            },
+            &mut ActionUi {
+                mode: context_mode(ActionContext::Tile {
+                    target,
+                    displayed_glyph: state.game.glyph_at(target),
+                }),
+                ..default()
+            },
+            &mut injected,
+            &mut deferred,
+            &state,
+        );
+        let mut app = deferred_test_app(state, injected, deferred);
+        app.update();
+        assert_eq!(
+            app.world().resource::<State>().pending,
+            Some(Pending::ThrowSelect)
+        );
+        app.update();
+        assert!(app.world().resource::<InjectedInput>().0.is_none());
+        app.world_mut().resource_mut::<InjectedInput>().0 = Some('e');
+        app.update();
+        assert!(matches!(
+            app.world().resource::<State>().pending,
+            Some(Pending::ThrowDirection(_))
+        ));
+        assert!(app.world().resource::<InjectedInput>().0.is_some());
+        app.update();
+        assert!(app.world().resource::<DeferredTargetInput>().0.is_none());
+    }
+
+    #[test]
+    fn deferred_zap_waits_for_stick_selection_then_injects_one_direction() {
+        let mut state = state(910_341);
+        let target = seen_passable_neighbor(&state.game);
+        let id = state.game.next_id;
+        state
+            .game
+            .player
+            .inventory
+            .push(pack_item(id, ItemKind::Stick, 0, 'z'));
+        let mut injected = InjectedInput::default();
+        let mut deferred = DeferredTargetInput::default();
+        apply_action(
+            TouchAction::Directional {
+                command: 'z',
+                target,
+            },
+            &mut ActionUi {
+                mode: context_mode(ActionContext::Tile {
+                    target,
+                    displayed_glyph: state.game.glyph_at(target),
+                }),
+                ..default()
+            },
+            &mut injected,
+            &mut deferred,
+            &state,
+        );
+        let mut app = deferred_test_app(state, injected, deferred);
+        app.update();
+        assert_eq!(
+            app.world().resource::<State>().pending,
+            Some(Pending::ZapSelect)
+        );
+        app.world_mut().resource_mut::<InjectedInput>().0 = Some('z');
+        app.update();
+        assert!(matches!(
+            app.world().resource::<State>().pending,
+            Some(Pending::ZapDirection(_))
+        ));
+        assert!(app.world().resource::<InjectedInput>().0.is_some());
+        app.update();
+        assert!(app.world().resource::<DeferredTargetInput>().0.is_none());
+    }
+
+    #[test]
+    fn move_and_trap_actions_wait_for_their_matching_direction_prompt() {
+        for (offset, command, expected_pending) in [
+            (0, 'm', Pending::MoveDirection),
+            (1, '^', Pending::TrapDirection),
+        ] {
+            let state = state(910_350 + offset);
+            let target = seen_passable_neighbor(&state.game);
+            let mut injected = InjectedInput::default();
+            let mut deferred = DeferredTargetInput::default();
+            apply_action(
+                TouchAction::Directional { command, target },
+                &mut ActionUi {
+                    mode: context_mode(ActionContext::Tile {
+                        target,
+                        displayed_glyph: state.game.glyph_at(target),
+                    }),
+                    ..default()
+                },
+                &mut injected,
+                &mut deferred,
+                &state,
+            );
+            let mut app = deferred_test_app(state, injected, deferred);
+            app.update();
+            assert_eq!(
+                app.world().resource::<State>().pending,
+                Some(expected_pending)
+            );
+            assert!(app.world().resource::<InjectedInput>().0.is_none());
+            app.update();
+            assert!(app.world().resource::<InjectedInput>().0.is_some());
+        }
+    }
+
+    #[test]
+    fn deferred_target_is_canceled_if_the_player_moves() {
+        let mut state = state(91_035);
+        let target = seen_passable_neighbor(&state.game);
+        let deferred = DeferredTargetInput(Some(DeferredTarget {
+            command: 'm',
+            origin: state.game.player.pos,
+            depth: state.game.depth,
+            target,
+            answer: DeferredAnswer::Direction('h'),
+            phase: DeferredPhase::WaitingForAnswer,
+        }));
+        state.game.player.pos = target;
+        state.pending = Some(Pending::MoveDirection);
+        let mut app = deferred_test_app(state, InjectedInput::default(), deferred);
+        app.update();
+        assert!(app.world().resource::<DeferredTargetInput>().0.is_none());
+    }
+
+    #[test]
+    fn deferred_target_is_canceled_on_escape_without_consuming_a_turn() {
+        let mut state = state(910_361);
+        let target = seen_passable_neighbor(&state.game);
+        state.pending = Some(Pending::MoveDirection);
+        state.modal = Some(Modal::inline_prompt("direction?"));
+        let turn = state.game.turn;
+        let deferred = DeferredTargetInput(Some(DeferredTarget {
+            command: 'm',
+            origin: state.game.player.pos,
+            depth: state.game.depth,
+            target,
+            answer: DeferredAnswer::Direction('h'),
+            phase: DeferredPhase::WaitingForAnswer,
+        }));
+        let mut app = deferred_test_app(state, InjectedInput(Some('\u{1b}')), deferred);
+        app.update();
+        assert!(app.world().resource::<DeferredTargetInput>().0.is_none());
+        assert_eq!(app.world().resource::<State>().game.turn, turn);
+    }
+
+    #[test]
+    fn deferred_target_is_canceled_on_level_change_and_game_end() {
+        for (offset, end_game) in [(0, false), (1, true)] {
+            let mut state = state(910_370 + offset);
+            let target = seen_passable_neighbor(&state.game);
+            state.pending = Some(Pending::MoveDirection);
+            let deferred = DeferredTargetInput(Some(DeferredTarget {
+                command: 'm',
+                origin: state.game.player.pos,
+                depth: state.game.depth,
+                target,
+                answer: DeferredAnswer::Direction('h'),
+                phase: DeferredPhase::WaitingForAnswer,
+            }));
+            if end_game {
+                state.game.end = mrzavec::game::EndState::Quit;
+            } else {
+                state.game.depth += 1;
+            }
+            let mut app = deferred_test_app(state, InjectedInput::default(), deferred);
+            app.update();
+            assert!(app.world().resource::<DeferredTargetInput>().0.is_none());
+        }
+    }
+
+    #[test]
+    fn disabled_actions_do_not_change_ui_input_or_game_state() {
+        let state = state(91_036);
+        let before = state.game.clone();
+        let mut ui = ActionUi {
+            mode: context_mode(player_context()),
+            ..default()
+        };
+        let mut injected = InjectedInput::default();
+        let mut deferred = DeferredTargetInput::default();
+        apply_action(
+            TouchAction::Disabled,
+            &mut ui,
+            &mut injected,
+            &mut deferred,
+            &state,
+        );
+        assert_eq!(state.game, before);
+        assert!(injected.0.is_none());
+        assert_eq!(ui.mode, context_mode(player_context()));
+    }
+
+    #[test]
+    fn context_modes_close_when_a_prompt_or_end_state_takes_over() {
+        let mut state = state(91_037);
+        state.pending = Some(Pending::Help);
+        assert_eq!(
+            normalized_action_mode(&state, context_mode(player_context()), 8),
+            ActionMenuMode::Closed
+        );
+    }
+
+    #[test]
+    fn context_modes_and_highlights_close_after_a_depth_change() {
+        let mut state = state(910_371);
+        let target = seen_passable_neighbor(&state.game);
+        let original_depth = state.game.depth;
+        let mut ui = ActionUi {
+            mode: context_mode(ActionContext::Tile {
+                target,
+                displayed_glyph: state.game.glyph_at(target),
+            }),
+            context_depth: Some(original_depth),
+            ..default()
+        };
+
+        state.game.depth += 1;
+        normalize_action_ui_state(&state, &mut ui, 8);
+
+        assert_eq!(ui.mode, ActionMenuMode::Closed);
+        assert_eq!(ui.context_depth, None);
+    }
+
+    #[test]
+    fn initial_game_message_teaches_both_player_and_tile_touch_entry_points() {
+        let game = Game::new(91_038);
+        assert_eq!(game.message_serial, 2);
+        assert!(game.recall_message.contains('@'));
+        assert!(game.recall_message.contains("karta"));
+        assert!(game.recall_message.contains("pozicija"));
+    }
+
+    #[test]
+    fn context_action_metadata_is_complete_for_every_compact_command() {
+        for entry in HELP_ENTRIES
+            .iter()
+            .filter(|entry| entry.action_label.is_some())
+        {
+            assert!(entry.action_priority.is_some());
+            assert!(entry.action_importance.is_some());
+        }
+    }
+
+    #[test]
+    fn pointer_mapping_uses_the_same_full_viewport_terminal_transform() {
+        let layout = calculate_terminal_layout(Vec2::new(400.0, 800.0));
+        let position =
+            layout.origin + Vec2::new(CELL_W * layout.scale * 17.5, CELL_H * layout.scale * 9.5);
+        assert_eq!(
+            pointer_cell(position, &layout),
+            Some(PointerCell { column: 17, row: 9 })
+        );
+        assert_eq!(
+            pointer_cell(layout.origin - Vec2::splat(0.1), &layout),
+            None
+        );
     }
 
     #[test]
     fn browser_frame_reserves_all_four_safe_area_insets() {
         let html = include_str!("../web/index.html");
         for edge in ["top", "right", "bottom", "left"] {
-            assert!(
-                html.contains(&format!("padding-{edge}: env(safe-area-inset-{edge}, 0px)")),
-                "the responsive game frame must reserve the {edge} safe-area inset"
-            );
-        }
-    }
-
-    #[test]
-    fn every_printable_help_command_is_in_exactly_one_palette_category() {
-        for entry in HELP_ENTRIES {
-            if !entry.print || entry.command == '\0' {
-                continue;
-            }
-            let occurrences: usize = CommandCategory::ALL
-                .into_iter()
-                .map(|category| usize::from(entry.category == category))
-                .sum();
-            assert_eq!(
-                occurrences,
-                1,
-                "{} must occur in exactly one palette category",
-                control_label(entry.command)
-            );
-            assert!(!command_palette_label(entry).trim().is_empty());
-            assert_eq!(
-                entry.dock_label.is_some(),
-                entry.dock_priority.is_some(),
-                "{} must define its compact label and priority together",
-                control_label(entry.command)
-            );
-            assert_eq!(
-                entry.dock_label.is_some(),
-                entry.dock_importance.is_some(),
-                "{} must define semantic dock importance with its compact label",
-                control_label(entry.command)
-            );
-        }
-        assert!(
-            HELP_ENTRIES
-                .iter()
-                .filter(|entry| entry.command == '\0')
-                .all(|entry| entry.print && entry.dock_label.is_none())
-        );
-    }
-
-    #[test]
-    fn command_palette_reaches_every_printable_command_once() {
-        let state = state(90_020);
-        let expected: std::collections::BTreeSet<char> = HELP_ENTRIES
-            .iter()
-            .filter_map(|entry| (entry.print && entry.command != '\0').then_some(entry.command))
-            .collect();
-        let mut actual = std::collections::BTreeSet::new();
-
-        for category in CommandCategory::ALL {
-            let category_entries = HELP_ENTRIES
-                .iter()
-                .filter(|entry| entry.print && entry.command != '\0' && entry.category == category)
-                .count();
-            for page in 0..category_entries.div_ceil(PALETTE_PAGE_SIZE).max(1) {
-                for spec in dock_specs(&state, DockMode::Category { category, page }) {
-                    if let DockAction::Command(command) = spec.action {
-                        assert!(
-                            actual.insert(command),
-                            "{} appeared more than once in the palette",
-                            control_label(command)
-                        );
-                    }
-                }
-            }
-        }
-
-        assert_eq!(actual, expected);
-        assert!(
-            dock_specs(&state, DockMode::Categories { page: 0 })
-                .iter()
-                .all(|spec| !matches!(spec.action, DockAction::Command(_)))
-        );
-    }
-
-    #[test]
-    fn gameplay_dock_ranks_context_and_exposes_exact_overflow() {
-        let mut state = state(90_021);
-        state.game.player.inventory.clear();
-        state.game.player.weapon = None;
-        state.game.player.armor = None;
-        state.game.player.rings = [None, None];
-        state.game.floor_items.clear();
-
-        assert!(contextual_commands(&state).is_empty());
-        let empty = gameplay_dock_specs(&state, 400.0);
-        assert_eq!(empty.len(), gameplay_columns(400.0));
-        assert_eq!(empty[0].action, DockAction::Command('s'));
-        assert_eq!(empty[1].action, DockAction::Command('.'));
-        assert_eq!(empty[2].layout, DockButtonLayout::Spacer);
-        assert_eq!(empty[3].action, DockAction::Disabled);
-        assert_eq!(empty[3].label, context_options_heading());
-        assert_eq!(empty[4].action, DockAction::OpenPalette);
-
-        let mut potion = mrzavec::item::Item::basic(990_021, ItemKind::Potion, 0);
-        potion.pos = Some(state.game.player.pos);
-        state.game.floor_items.push(potion);
-        state
-            .game
-            .player
-            .inventory
-            .push(pack_item(990_022, ItemKind::Food, 0, 'a'));
-        state
-            .game
-            .player
-            .inventory
-            .push(pack_item(990_023, ItemKind::Stick, 0, 'b'));
-
-        let actions = contextual_commands(&state);
-        assert_eq!(actions[0], ',');
-        assert_eq!(actions, vec![',', 'e', 'z', 'w']);
-        let narrow = gameplay_dock_specs(&state, 400.0);
-        assert_eq!(narrow[0].action, DockAction::Command(','));
-        assert_eq!(narrow[0].tone, DockButtonTone::Urgent);
-        assert_eq!(narrow[1].action, DockAction::Command('e'));
-        assert_eq!(narrow[2].action, DockAction::Command('z'));
-        assert_eq!(narrow[3].action, DockAction::OpenContextActions);
-        assert_eq!(narrow[3].label, context_options_count_label(3));
-        assert_eq!(narrow[4].action, DockAction::OpenPalette);
-        assert_eq!(context_overlay_commands(&state, 400.0), vec!['w', 's', '.']);
-
-        let very_narrow = gameplay_dock_specs(&state, 320.0);
-        assert_eq!(very_narrow.len(), 4);
-        assert_eq!(very_narrow[0].action, DockAction::Command(','));
-        assert_eq!(very_narrow[0].tone, DockButtonTone::Urgent);
-        assert_eq!(very_narrow[1].action, DockAction::Command('e'));
-        assert_eq!(very_narrow[2].action, DockAction::OpenContextActions);
-        assert_eq!(very_narrow[2].label, context_options_count_label(4));
-        assert_eq!(very_narrow[3].action, DockAction::OpenPalette);
-        assert_eq!(
-            context_overlay_commands(&state, 320.0),
-            vec!['z', 'w', 's', '.']
-        );
-        let two_columns = gameplay_dock_specs(&state, 150.0);
-        assert_eq!(two_columns.len(), 2);
-        assert_eq!(
-            two_columns[0].action,
-            DockAction::OpenContextActions,
-            "when no direct slot fits, Možnosti retains every ranked command"
-        );
-        assert_eq!(
-            two_columns[0].label,
-            context_options_count_label(ranked_gameplay_commands(&state).len())
-        );
-        assert_eq!(two_columns[1].action, DockAction::OpenPalette);
-
-        let overlay_specs =
-            palette_content_specs(&state, DockMode::ContextActions { page: 0 }, 320.0);
-        let overlay_commands: Vec<_> = overlay_specs
-            .into_iter()
-            .filter_map(|spec| match spec.action {
-                DockAction::Command(command) => Some(command),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(overlay_commands, vec!['z', 'w', 's', '.']);
-        assert!(overlay_commands.iter().all(|command| {
-            !very_narrow[..2]
-                .iter()
-                .any(|spec| spec.action == DockAction::Command(*command))
-        }));
-
-        state.game.player.pos = state.game.dungeon.stairs;
-        state.game.floor_items.clear();
-        state.game.player.inventory.clear();
-        let without_amulet = contextual_commands(&state);
-        assert_eq!(without_amulet[0], '>');
-        assert!(!without_amulet.contains(&'<'));
-
-        state.game.has_amulet = true;
-        let with_amulet = contextual_commands(&state);
-        assert_eq!(with_amulet, vec!['<', '>']);
-        let stairs = gameplay_dock_specs(&state, 320.0);
-        assert_eq!(stairs[0].action, DockAction::Command('<'));
-        assert_eq!(stairs[1].action, DockAction::Command('>'));
-        assert_eq!(stairs[0].tone, DockButtonTone::Urgent);
-        assert_eq!(stairs[1].tone, DockButtonTone::Urgent);
-
-        state.game.player.pos = mrzavec::map::Pos::new(0, 0);
-        state.game.has_amulet = false;
-        state.game.player.inventory.clear();
-        state.game.player.armor = Some(990_024);
-        state.game.player.rings[0] = Some(990_025);
-        let equipped_actions = contextual_commands(&state);
-        assert!(equipped_actions.contains(&'T'));
-        assert!(equipped_actions.contains(&'R'));
-
-        state.pending = Some(Pending::Help);
-        state.modal = Some(Modal::full_screen(help_text()));
-        assert!(contextual_commands(&state).is_empty());
-    }
-
-    #[test]
-    fn metadata_ranking_is_urgent_first_and_stable_for_ties() {
-        let ranked = rank_dock_commands(['P', '.', 'W', '>', 's', 'w', ',']);
-        let commands: Vec<_> = ranked.iter().map(|command| command.command).collect();
-        assert_eq!(commands, vec![',', '>', 'w', 'W', 'P', 's', '.']);
-        assert_eq!(ranked[0].importance, DockImportance::Urgent);
-        assert_eq!(ranked[1].importance, DockImportance::Urgent);
-        assert_eq!(ranked[2].priority, ranked[3].priority);
-        assert!(ranked[2].declaration_order < ranked[3].declaration_order);
-    }
-
-    #[test]
-    fn urgent_tone_is_persistent_inverse_and_arms_as_inverse_of_inverse() {
-        assert_eq!(
-            button_colors(DockButtonTone::Urgent, false, false),
-            (DOCK_BUTTON_PRESSED_COLOR, Color::BLACK, GLYPH_COLOR)
-        );
-        assert_eq!(
-            button_colors(DockButtonTone::Urgent, true, false),
-            (DOCK_BUTTON_COLOR, GLYPH_COLOR, DOCK_BORDER_COLOR)
-        );
-    }
-
-    #[test]
-    fn inventory_fallback_is_nonurgent_and_options_disable_without_overflow() {
-        let mut state = state(90_029);
-        state.game.player.inventory.clear();
-        state.game.player.weapon = None;
-        state.game.player.armor = None;
-        state.game.player.rings = [None, None];
-        state.game.floor_items.clear();
-
-        let ranked = rank_dock_commands(['i', 's', '.']);
-        let commands: Vec<_> = ranked.iter().map(|command| command.command).collect();
-        assert_eq!(commands, vec!['i', 's', '.']);
-        assert_eq!(ranked[0].importance, DockImportance::Fallback);
-        assert_eq!(dock_command_tone('i'), DockButtonTone::Normal);
-
-        let wide = gameplay_dock_specs(&state, 984.0);
-        assert_eq!(wide[0].action, DockAction::Command('s'));
-        assert_eq!(wide[1].action, DockAction::Command('.'));
-        assert_eq!(wide[wide.len() - 2].action, DockAction::Disabled);
-        assert_eq!(wide[wide.len() - 2].label, context_options_heading());
-        assert_eq!(wide[wide.len() - 1].action, DockAction::OpenPalette);
-        assert!(context_overlay_commands(&state, 984.0).is_empty());
-    }
-
-    #[test]
-    fn gameplay_dock_exposes_each_matching_inventory_action_in_isolation() {
-        for (offset, kind, command) in [
-            (0, ItemKind::Potion, 'q'),
-            (1, ItemKind::Scroll, 'r'),
-            (2, ItemKind::Food, 'e'),
-            (3, ItemKind::Stick, 'z'),
-            (4, ItemKind::Weapon, 'w'),
-            (5, ItemKind::Armor, 'W'),
-            (6, ItemKind::Ring, 'P'),
-        ] {
-            let mut state = state(90_030 + offset);
-            state.game.player.inventory = vec![pack_item(990_030 + offset, kind, 0, 'a')];
-            state.game.player.weapon = None;
-            state.game.player.armor = None;
-            state.game.player.rings = [None, None];
-            state.game.floor_items.clear();
-
-            let actions = contextual_commands(&state);
-            assert!(
-                actions.contains(&command),
-                "{command} should be offered for {kind:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn gameplay_dock_is_one_map_aligned_row_with_fixed_final_anchors() {
-        let base_state = state(90_022);
-        let mut contextual = state(90_022);
-        let mut item = mrzavec::item::Item::basic(990_022, ItemKind::Potion, 0);
-        item.pos = Some(contextual.game.player.pos);
-        contextual.game.floor_items.push(item);
-
-        for (window_size, current) in [
-            (Vec2::new(320.0, 480.0), &base_state),
-            (Vec2::new(400.0, 800.0), &base_state),
-            (Vec2::new(1366.0, 768.0), &base_state),
-            (Vec2::new(320.0, 480.0), &contextual),
-            (Vec2::new(400.0, 800.0), &contextual),
-            (Vec2::new(1366.0, 768.0), &contextual),
-        ] {
-            let screen = calculate_screen_layout(window_size, current, DockMode::Gameplay);
-            assert_eq!(screen.dock.rows, 1);
-            assert_eq!(screen.dock.height, dock_height(1));
-            assert_eq!(screen.dock.rail_left, screen.terminal.origin.x);
-            assert_eq!(screen.dock.rail_width, screen.terminal.rendered_size.x);
-            assert!(screen.dock.button_width >= DOCK_MIN_BUTTON_WIDTH);
-            let options = screen.base_specs.len() - 2;
-            assert!(
-                matches!(
-                    screen.base_specs[options].action,
-                    DockAction::OpenContextActions | DockAction::Disabled
-                ),
-                "Možnosti must be the penultimate gameplay control"
-            );
-            assert_eq!(
-                screen.base_specs[options + 1].action,
-                DockAction::OpenPalette,
-                "Komandy must be the far-right gameplay control"
-            );
-            assert!(screen.base_specs[options + 1].label.contains("Komandy"));
-            assert!(screen.base_specs[options].label.contains("Možnosti"));
-            assert_eq!(
-                screen
-                    .base_specs
-                    .iter()
-                    .filter(|spec| spec.label.contains("Komandy"))
-                    .count(),
-                1,
-                "normal gameplay exposes exactly one global Komandy control"
-            );
-        }
-
-        let narrow =
-            calculate_screen_layout(Vec2::new(320.0, 480.0), &contextual, DockMode::Gameplay);
-        let wide =
-            calculate_screen_layout(Vec2::new(1366.0, 768.0), &contextual, DockMode::Gameplay);
-        let direct_count = |layout: &ScreenLayout| {
-            layout.base_specs[..layout.base_specs.len() - 2]
-                .iter()
-                .filter(|spec| matches!(spec.action, DockAction::Command(_)))
-                .count()
-        };
-        assert!(direct_count(&wide) > direct_count(&narrow));
-    }
-
-    #[test]
-    fn responsive_density_uses_rendered_map_width_not_raw_window_width() {
-        let state = state(90_023);
-        let short_wide_window =
-            calculate_screen_layout(Vec2::new(1000.0, 400.0), &state, DockMode::Gameplay);
-        assert!(
-            gameplay_columns(short_wide_window.terminal.rendered_size.x) < gameplay_columns(1000.0)
-        );
-        assert_eq!(
-            short_wide_window.base_specs.len(),
-            gameplay_columns(short_wide_window.terminal.rendered_size.x)
-        );
-        assert_eq!(
-            short_wide_window.dock.rail_width,
-            short_wide_window.terminal.rendered_size.x
-        );
-    }
-
-    #[test]
-    fn gameplay_capacity_is_monotonic_as_the_terminal_rail_grows() {
-        let mut previous = gameplay_columns(0.0);
-        for width in 1..=1_400 {
-            let current = gameplay_columns(width as f32);
-            assert!(
-                current >= previous,
-                "capacity fell from {previous} to {current} at {width}px"
-            );
-            previous = current;
-        }
-        assert!(gameplay_columns(984.0) > gameplay_columns(400.0));
-    }
-
-    #[test]
-    fn prompt_rows_are_content_derived_and_keep_minimum_targets() {
-        let mut confirmation = state(90_024);
-        confirmation.pending = Some(Pending::QuitConfirm);
-        confirmation.modal = Some(Modal::inline_prompt("Iziti?"));
-        let confirmation_layout =
-            calculate_screen_layout(Vec2::new(400.0, 800.0), &confirmation, DockMode::Gameplay);
-        assert_eq!(confirmation_layout.base_specs.len(), 3);
-        assert_eq!(confirmation_layout.dock.rows, 1);
-        assert_eq!(confirmation_layout.dock.height, dock_height(1));
-
-        let mut direction = state(90_025);
-        direction.pending = Some(Pending::MoveDirection);
-        direction.modal = Some(Modal::overlay("Kamo?"));
-        let direction_layout =
-            calculate_screen_layout(Vec2::new(400.0, 800.0), &direction, DockMode::Gameplay);
-        assert_eq!(direction_layout.base_specs.len(), 9);
-        assert_eq!(direction_layout.dock.rows, 2);
-        assert!(direction_layout.dock.button_width >= DOCK_MIN_BUTTON_WIDTH);
-
-        let very_narrow =
-            calculate_screen_layout(Vec2::new(320.0, 480.0), &direction, DockMode::Gameplay);
-        assert_eq!(very_narrow.dock.rows, 3);
-        assert!(very_narrow.dock.button_width >= DOCK_MIN_BUTTON_WIDTH);
-        assert!(very_narrow.dock.height < 480.0);
-    }
-
-    #[test]
-    fn item_and_option_choices_use_paginated_unscaled_overlay_controls() {
-        let mut picky = state(90_051);
-        picky.game.player.inventory = (0..26)
-            .map(|index| {
-                pack_item(
-                    92_000 + index,
-                    ItemKind::Potion,
-                    0,
-                    (b'a' + index as u8) as char,
-                )
-            })
-            .collect();
-        picky.modal = picky_inventory_prompt(&mut picky);
-
-        let first = calculate_screen_layout_with_prompt_page(
-            Vec2::new(400.0, 800.0),
-            &picky,
-            DockMode::Gameplay,
-            0,
-        );
-        let first_overlay = first.overlay.expect("item choices use a Bevy overlay");
-        assert_eq!(first_overlay.content.len(), PROMPT_CHOICE_PAGE_SIZE);
-        assert!(
-            first_overlay
-                .content
-                .iter()
-                .all(|spec| spec.layout == DockButtonLayout::FullWidth)
-        );
-        assert_eq!(
-            first_overlay
-                .navigation
-                .iter()
-                .map(|spec| spec.action)
-                .collect::<Vec<_>>(),
-            vec![
-                DockAction::Disabled,
-                DockAction::NextPromptPage,
-                DockAction::Command('\u{1b}')
-            ]
-        );
-
-        let last = calculate_screen_layout_with_prompt_page(
-            Vec2::new(400.0, 800.0),
-            &picky,
-            DockMode::Gameplay,
-            4,
-        );
-        let last_overlay = last.overlay.expect("last item page remains available");
-        assert_eq!(last.terminal, first.terminal);
-        assert_eq!(
-            last_overlay
-                .content
-                .iter()
-                .map(|spec| spec.action)
-                .collect::<Vec<_>>(),
-            vec![DockAction::Command('y'), DockAction::Command('z')]
-        );
-        assert_eq!(
-            last_overlay
-                .navigation
-                .iter()
-                .map(|spec| spec.action)
-                .collect::<Vec<_>>(),
-            vec![
-                DockAction::PreviousPromptPage,
-                DockAction::Disabled,
-                DockAction::Command('\u{1b}')
-            ]
-        );
-
-        let mut options = state(90_052);
-        show_option(&mut options, 0);
-        let option_page = calculate_screen_layout_with_prompt_page(
-            Vec2::new(320.0, 480.0),
-            &options,
-            DockMode::Gameplay,
-            1,
-        );
-        let option_overlay = option_page.overlay.expect("options use a Bevy overlay");
-        assert_eq!(
-            option_overlay
-                .content
-                .iter()
-                .map(|spec| spec.action)
-                .collect::<Vec<_>>(),
-            (6..OPTION_COUNT)
-                .map(DockAction::OptionRow)
-                .collect::<Vec<_>>()
-        );
-
-        let old = options.game.options.passgo;
-        let starting_turn = options.game.turn;
-        let mut dock_ui = DockUi {
-            prompt_pending: options.pending,
-            ..default()
-        };
-        let mut injected = InjectedInput::default();
-        apply_dock_action(
-            DockAction::OptionRow(4),
-            &mut dock_ui,
-            &mut injected,
-            &mut options,
-        );
-        assert_eq!(options.game.options.passgo, !old);
-        assert_eq!(options.game.turn, starting_turn);
-        assert_eq!(injected.0, None);
-
-        dock_ui.prompt_page = 1;
-        apply_dock_action(
-            DockAction::OptionRow(7),
-            &mut dock_ui,
-            &mut injected,
-            &mut options,
-        );
-        normalize_prompt_choice_state(&options, &mut dock_ui);
-        assert_eq!(options.pending, Some(Pending::Options(7)));
-        assert_eq!(
-            dock_ui.prompt_page, 1,
-            "activating a page-two option must keep its edited row visible"
-        );
-        let edited = calculate_screen_layout_with_prompt_page(
-            Vec2::new(320.0, 480.0),
-            &options,
-            DockMode::Gameplay,
-            dock_ui.prompt_page,
-        );
-        let edited_overlay = edited.overlay.expect("edited option remains overlaid");
-        let edited_spec = edited_overlay
-            .content
-            .iter()
-            .find(|spec| spec.action == DockAction::OptionRow(7))
-            .expect("active string option remains on the visible page");
-        assert_eq!(
-            Some(edited_spec.label.as_str()),
-            options
-                .modal
-                .as_ref()
-                .and_then(|modal| modal.text.lines().nth(7))
-        );
-    }
-
-    #[test]
-    fn palette_is_a_map_aligned_overlay_that_never_rescales_the_terminal() {
-        let state = state(90_026);
-        for window_size in [
-            Vec2::new(984.0, 760.0),
-            Vec2::new(400.0, 800.0),
-            Vec2::new(800.0, 360.0),
-        ] {
-            let gameplay = calculate_screen_layout(window_size, &state, DockMode::Gameplay);
-            let categories =
-                calculate_screen_layout(window_size, &state, DockMode::Categories { page: 0 });
-            assert_eq!(categories.terminal, gameplay.terminal);
-            assert_eq!(categories.dock, gameplay.dock);
-            assert_eq!(categories.dock.rail_left, categories.terminal.origin.x);
-            assert_eq!(
-                categories.dock.rail_width,
-                categories.terminal.rendered_size.x
-            );
-            let overlay = categories.overlay.expect("categories use an overlay");
-            assert!(overlay.height <= window_size.y - DOCK_GAP * 2.0 + f32::EPSILON);
-            assert_eq!(
-                overlay.height,
-                palette_overlay_height(overlay.content.len())
-            );
-        }
-    }
-
-    #[test]
-    fn palette_breadcrumbs_page_counts_and_navigation_slots_are_stable() {
-        let state = state(90_027);
-        let context_heading = palette_heading(&state, DockMode::ContextActions { page: 0 }, 320.0);
-        assert!(context_heading.starts_with(&context_options_heading()));
-        assert!(!context_heading.contains(&commands_heading()));
-
-        let category_pages = mode_page_count(&state, DockMode::Categories { page: 0 }, 400.0);
-        assert_eq!(
-            category_pages,
-            CommandCategory::ALL.len().div_ceil(PALETTE_PAGE_SIZE)
-        );
-        assert_eq!(
-            palette_content_specs(&state, DockMode::Categories { page: 0 }, 400.0).len(),
-            PALETTE_PAGE_SIZE
-        );
-        assert_eq!(
-            palette_content_specs(&state, DockMode::Categories { page: 1 }, 400.0).len(),
-            CommandCategory::ALL.len() - PALETTE_PAGE_SIZE
-        );
-        let first_categories =
-            palette_navigation_specs(&state, DockMode::Categories { page: 0 }, 400.0);
-        let last_categories = palette_navigation_specs(
-            &state,
-            DockMode::Categories {
-                page: category_pages - 1,
-            },
-            400.0,
-        );
-        assert_eq!(first_categories[1].action, DockAction::Disabled);
-        assert_eq!(first_categories[2].action, DockAction::NextPage);
-        assert_eq!(last_categories[1].action, DockAction::PreviousPage);
-        assert_eq!(last_categories[2].action, DockAction::Disabled);
-
-        let category = CommandCategory::Information;
-        let pages = mode_page_count(&state, DockMode::Category { category, page: 0 }, 400.0);
-        assert!(pages > 1);
-        let heading = palette_heading(&state, DockMode::Category { category, page: 1 }, 400.0);
-        assert!(heading.contains('/'));
-        assert!(heading.ends_with(&format!("2/{pages}")));
-
-        let first =
-            palette_navigation_specs(&state, DockMode::Category { category, page: 0 }, 400.0);
-        let last = palette_navigation_specs(
-            &state,
-            DockMode::Category {
-                category,
-                page: pages - 1,
-            },
-            400.0,
-        );
-        assert_eq!(first.len(), 4);
-        assert_eq!(last.len(), 4);
-        assert_eq!(first[1].action, DockAction::Disabled);
-        assert_eq!(last[2].action, DockAction::Disabled);
-        assert_eq!(first[0].action, DockAction::BackToCategories);
-        assert_eq!(last[3].action, DockAction::ClosePalette);
-    }
-
-    #[test]
-    fn injected_dock_input_uses_the_normal_keyboard_path() {
-        let mut initial = state(90_002);
-        initial.game.player.inventory = vec![pack_item(91_000, ItemKind::Potion, 0, 'a')];
-        let mut app = keyboard_app(initial);
-        app.world_mut().resource_mut::<InjectedInput>().0 = Some('q');
-        press_keys(&mut app, &[KeyCode::ShiftLeft]);
-
-        app.update();
-
-        let state = app.world().resource::<State>();
-        assert_eq!(state.pending, Some(Pending::Quaff));
-        assert!(
-            state
-                .modal
-                .as_deref()
-                .is_some_and(|modal| modal.starts_with("a) "))
-        );
-    }
-
-    #[test]
-    fn dock_button_uses_the_command_path_and_cancels_travel() {
-        let mut initial = state(90_010);
-        initial.game.player.inventory = vec![pack_item(91_010, ItemKind::Potion, 0, 'a')];
-        let target = seen_passable_neighbor(&initial.game);
-        assert!(initial.game.start_travel(target));
-        let mut app = dock_input_app(initial);
-        let button = spawn_test_dock_button(&mut app, DockAction::Command('q'));
-
-        arm_test_dock_button(&mut app, button);
-        assert!(app.world().resource::<State>().game.is_traveling());
-        assert_eq!(app.world().resource::<State>().pending, None);
-
-        release_test_dock_button(&mut app, button);
-
-        let current = app.world().resource::<State>();
-        assert!(!current.game.is_traveling());
-        assert_eq!(current.pending, Some(Pending::Quaff));
-        assert!(
-            current
-                .modal
-                .as_deref()
-                .is_some_and(|modal| modal.starts_with("a) "))
-        );
-        let turn = current.game.turn;
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .clear();
-        app.update();
-        assert_eq!(app.world().resource::<State>().game.turn, turn);
-    }
-
-    #[test]
-    fn pressing_any_dock_button_cancels_travel_before_another_step() {
-        let mut initial = state(90_049);
-        let target = seen_passable_neighbor(&initial.game);
-        assert!(initial.game.start_travel(target));
-        let starting_turn = initial.game.turn;
-        let mut app = dock_input_app(initial);
-        app.add_systems(Update, advance_pointer_travel.after(keyboard));
-        let button = spawn_test_dock_button(&mut app, DockAction::Command('s'));
-
-        arm_test_dock_button(&mut app, button);
-
-        let state = app.world().resource::<State>();
-        assert!(!state.game.is_traveling());
-        assert_eq!(
-            state.game.turn, starting_turn,
-            "pointer-down must cancel travel before the release activates a command"
-        );
-        assert!(app.world().resource::<DockPress>().armed.is_some());
-        assert_eq!(app.world().resource::<InjectedInput>().0, None);
-    }
-
-    #[test]
-    fn dragging_outside_cancels_a_dock_action_even_if_release_returns_inside() {
-        let initial_turn = state(90_011).game.turn;
-        let mut app = dock_input_app(state(90_011));
-        let button = spawn_test_dock_button(&mut app, DockAction::Command('.'));
-        arm_test_dock_button(&mut app, button);
-
-        set_test_cursor(&mut app, Vec2::new(200.0, 200.0));
-        *app.world_mut()
-            .entity_mut(button)
-            .get_mut::<Interaction>()
-            .expect("test dock button has interaction") = Interaction::None;
-        app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .clear();
-
-        release_test_dock_button(&mut app, button);
-        assert_eq!(app.world().resource::<State>().game.turn, initial_turn);
-        assert_eq!(app.world().resource::<InjectedInput>().0, None);
-        assert!(app.world().resource::<DockPress>().armed.is_none());
-    }
-
-    #[test]
-    fn disabled_and_secondary_pointers_cannot_replace_an_armed_action() {
-        let first = ArmedDockButton {
-            entity: Entity::from_bits(1),
-            action: DockAction::Command('.'),
-            pointer: DockPointer::Touch(7),
-            canceled: false,
-        };
-        let second = ArmedDockButton {
-            entity: Entity::from_bits(2),
-            action: DockAction::Command('s'),
-            pointer: DockPointer::Touch(8),
-            canceled: false,
-        };
-        let mut press = DockPress::default();
-        assert!(press.try_arm(first));
-        assert!(!press.try_arm(second));
-        assert_eq!(press.armed, Some(first));
-
-        let mut dock_ui = DockUi::default();
-        let mut injected = InjectedInput::default();
-        let mut state = state(90_048);
-        apply_dock_action(
-            DockAction::Disabled,
-            &mut dock_ui,
-            &mut injected,
-            &mut state,
-        );
-        assert_eq!(dock_ui.mode, DockMode::Gameplay);
-        assert_eq!(injected.0, None);
-    }
-
-    #[test]
-    fn dock_search_wait_and_pickup_match_keyboard_commands() {
-        for (seed, command, key) in [(90_040, 's', KeyCode::KeyS), (90_041, '.', KeyCode::Period)] {
-            let initial_turn = state(seed).game.turn;
-            let mut dock_app = dock_input_app(state(seed));
-            let button = spawn_test_dock_button(&mut dock_app, DockAction::Command(command));
-            arm_test_dock_button(&mut dock_app, button);
-            assert_eq!(dock_app.world().resource::<State>().game.turn, initial_turn);
-            release_test_dock_button(&mut dock_app, button);
-
-            let mut keyboard_app = keyboard_app(state(seed));
-            press_keys(&mut keyboard_app, &[key]);
-            keyboard_app.update();
-
-            let dock_turn = dock_app.world().resource::<State>().game.turn;
-            let keyboard_turn = keyboard_app.world().resource::<State>().game.turn;
-            assert_eq!(dock_turn, keyboard_turn);
-            assert_eq!(dock_turn, initial_turn + 1);
-        }
-
-        fn pickup_state(seed: u64, id: u64) -> State {
-            let mut state = state(seed);
-            state.game.floor_items.clear();
-            let mut item = mrzavec::item::Item::basic(id, ItemKind::Potion, 0);
-            item.pos = Some(state.game.player.pos);
-            state.game.floor_items.push(item);
-            state
-        }
-
-        let item_id = 990_042;
-        let mut dock_app = dock_input_app(pickup_state(90_042, item_id));
-        let button = spawn_test_dock_button(&mut dock_app, DockAction::Command(','));
-        arm_test_dock_button(&mut dock_app, button);
-        release_test_dock_button(&mut dock_app, button);
-
-        let mut keyboard_app = keyboard_app(pickup_state(90_042, item_id));
-        press_keys(&mut keyboard_app, &[KeyCode::Comma]);
-        keyboard_app.update();
-
-        for app in [&dock_app, &keyboard_app] {
-            let state = app.world().resource::<State>();
-            assert!(
-                state
-                    .game
-                    .player
-                    .inventory
-                    .iter()
-                    .any(|item| item.id == item_id && item.in_pack)
-            );
-            assert!(state.game.floor_items.iter().all(|item| item.id != item_id));
-        }
-        assert_eq!(
-            dock_app.world().resource::<State>().game.turn,
-            keyboard_app.world().resource::<State>().game.turn
-        );
-    }
-
-    #[test]
-    fn palette_navigation_is_free_and_selection_executes_exactly_one_command() {
-        let initial = state(90_024);
-        let starting_turn = initial.game.turn;
-        let mut app = dock_input_app(initial);
-        let palette = spawn_test_dock_button(&mut app, DockAction::OpenPalette);
-        arm_test_dock_button(&mut app, palette);
-        release_test_dock_button(&mut app, palette);
-
-        assert_eq!(
-            app.world().resource::<DockUi>().mode,
-            DockMode::Categories { page: 0 }
-        );
-        assert_eq!(app.world().resource::<State>().game.turn, starting_turn);
-        assert_eq!(app.world().resource::<State>().pending, None);
-
-        press_keys(&mut app, &[KeyCode::Escape]);
-        app.update();
-
-        assert_eq!(app.world().resource::<DockUi>().mode, DockMode::Gameplay);
-        assert_eq!(app.world().resource::<State>().game.turn, starting_turn);
-        assert_eq!(app.world().resource::<State>().pending, None);
-
-        press_keys(&mut app, &[]);
-        let palette = spawn_test_dock_button(&mut app, DockAction::OpenPalette);
-        arm_test_dock_button(&mut app, palette);
-        release_test_dock_button(&mut app, palette);
-
-        let help = spawn_test_dock_button(&mut app, DockAction::Command('?'));
-        arm_test_dock_button(&mut app, help);
-        release_test_dock_button(&mut app, help);
-
-        let state = app.world().resource::<State>();
-        assert_eq!(state.pending, Some(Pending::Help));
-        assert_eq!(state.game.turn, starting_turn);
-        assert_eq!(app.world().resource::<DockUi>().mode, DockMode::Gameplay);
-    }
-
-    #[test]
-    fn palette_overlay_intercepts_map_pointer_input() {
-        let initial = state(90_028);
-        let target = seen_passable_neighbor(&initial.game);
-        let player = initial.game.player.pos;
-        let target_cell = PointerCell {
-            column: target.x as usize,
-            row: DUNGEON_FIRST_ROW + target.y as usize - 1,
-        };
-        let mut app = pointer_keyboard_app(initial);
-        app.world_mut().resource_mut::<DockUi>().mode = DockMode::Categories { page: 0 };
-
-        click_cell(&mut app, target_cell);
-
-        let state = app.world().resource::<State>();
-        assert_eq!(state.game.player.pos, player);
-        assert!(!state.game.is_traveling());
-    }
-
-    #[test]
-    fn end_screen_escape_button_and_keyboard_escape_exit() {
-        for injected in [false, true] {
-            let mut ended = state(90_025 + u64::from(injected));
-            ended.game.end = mrzavec::game::EndState::Quit;
-            ended.score_recorded = true;
-            ended.modal = Some(Modal::full_screen("Konec"));
-            assert!(
-                dock_specs(&ended, DockMode::Gameplay)
-                    .iter()
-                    .any(|spec| spec.action == DockAction::Command('\u{1b}'))
-            );
-            let mut app = keyboard_app(ended);
-            if injected {
-                app.world_mut().resource_mut::<InjectedInput>().0 = Some('\u{1b}');
-            } else {
-                press_keys(&mut app, &[KeyCode::Escape]);
-            }
-
-            app.update();
-
-            assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
-        }
-    }
-
-    #[test]
-    fn identify_glyph_is_inline_without_prior_events_and_pointer_selection_closes_it() {
-        let mut initial = state(90_013);
-        initial.game.messages.clear();
-        initial.game.recall_message.clear();
-        assert!(initial.visible_message.is_none());
-        let player = initial.game.player.pos;
-        let player_row = DUNGEON_FIRST_ROW + player.y as usize - 1;
-        let mut app = pointer_keyboard_app(initial);
-
-        press_keys(&mut app, &[KeyCode::Slash]);
-        app.update();
-
-        {
-            let state = app.world().resource::<State>();
-            assert_eq!(state.pending, Some(Pending::IdentifyGlyph));
-            assert_eq!(
-                state.modal.as_ref().unwrap().presentation,
-                ModalPresentation::InlinePrompt
-            );
-            assert!(state.visible_message.is_none());
-            let buffer = display(state);
-            let events = (0..EVENT_ROWS)
-                .map(|row| display_row(&buffer, row))
-                .collect::<String>();
-            assert!(events.contains("Čto hoćeš opoznati?"));
-            assert_eq!(buffer[player_row * DISPLAY_WIDTH + player.x as usize], '@');
-            assert!(display_row(&buffer, STATUS_ROW).starts_with("Stųp:"));
-            assert_eq!(buffer.len(), DISPLAY_WIDTH * (STATUS_ROW + 1));
-            assert!(
-                dock_specs(state, DockMode::Gameplay)
-                    .iter()
-                    .any(|control| control.action == DockAction::Command('\u{1b}'))
-            );
-        }
-
-        press_keys(&mut app, &[]);
-        click_cell(
-            &mut app,
-            PointerCell {
-                column: player.x as usize,
-                row: player_row,
-            },
-        );
-
-        let state = app.world().resource::<State>();
-        assert!(state.pending.is_none());
-        assert!(state.modal.is_none());
-        assert!(
-            state
-                .game
-                .messages
-                .last()
-                .is_some_and(|message| message.contains("'@': ty"))
-        );
-    }
-
-    #[test]
-    fn confirmation_and_discovery_prompts_are_inline_without_prior_events() {
-        for (keys, pending) in [
-            ([KeyCode::ShiftLeft, KeyCode::KeyQ], Pending::QuitConfirm),
-            ([KeyCode::ShiftLeft, KeyCode::KeyD], Pending::Discoveries),
-        ] {
-            let mut initial = state(90_014);
-            initial.game.messages.clear();
-            initial.game.recall_message.clear();
-            let player = initial.game.player.pos;
-            let player_row = DUNGEON_FIRST_ROW + player.y as usize - 1;
-            let mut app = keyboard_app(initial);
-
-            press_keys(&mut app, &keys);
-            app.update();
-
-            let state = app.world().resource::<State>();
-            assert_eq!(state.pending, Some(pending));
-            assert_eq!(
-                state.modal.as_ref().unwrap().presentation,
-                ModalPresentation::InlinePrompt
-            );
-            assert!(state.visible_message.is_none());
-            let buffer = display(state);
-            assert_eq!(buffer[player_row * DISPLAY_WIDTH + player.x as usize], '@');
-            assert!(display_row(&buffer, STATUS_ROW).starts_with("Stųp:"));
-            let actions: Vec<_> = dock_specs(state, DockMode::Gameplay)
-                .into_iter()
-                .map(|spec| spec.action)
-                .collect();
-            assert!(actions.contains(&DockAction::Command('\u{1b}')));
-            if pending == Pending::QuitConfirm {
-                assert!(actions.contains(&DockAction::Command('y')));
-                assert!(actions.contains(&DockAction::Command('n')));
-            }
-        }
-    }
-
-    #[test]
-    fn pointer_routes_item_rows_directions_map_identification_and_cancel() {
-        let mut item_state = state(90_003);
-        item_state.game.player.inventory = vec![
-            pack_item(91_001, ItemKind::Potion, 0, 'a'),
-            pack_item(91_002, ItemKind::Potion, 1, 'b'),
-        ];
-        item_state.modal = select_item_menu(&mut item_state, Pending::Quaff);
-        assert_eq!(
-            pointer_action_at_cell(&item_state, PointerCell { column: 70, row: 1 }),
-            Some(PointerAction::Key('b'))
-        );
-        assert!(
-            dock_specs(&item_state, DockMode::Gameplay)
-                .iter()
-                .any(|spec| spec.action == DockAction::Command('\u{1b}'))
-        );
-
-        let mut picky = state(90_012);
-        picky.game.player.inventory = vec![
-            pack_item(91_012, ItemKind::Potion, 0, 'a'),
-            pack_item(91_013, ItemKind::Food, 0, 'b'),
-        ];
-        picky.modal = picky_inventory_prompt(&mut picky);
-        assert_eq!(
-            pointer_action_at_cell(&picky, PointerCell { column: 70, row: 2 }),
-            Some(PointerAction::Key('b'))
-        );
-        let mut app = pointer_keyboard_app(picky);
-        click_cell(&mut app, PointerCell { column: 70, row: 2 });
-        let picky = app.world().resource::<State>();
-        assert_eq!(picky.pending, None);
-        assert!(
-            picky
-                .game
-                .messages
-                .last()
-                .is_some_and(|line| line.starts_with("b) "))
-        );
-
-        let mut paged_picky = state(90_013);
-        paged_picky.game.player.inventory = (0..26)
-            .map(|index| {
-                pack_item(
-                    91_100 + index,
-                    ItemKind::Potion,
-                    0,
-                    (b'a' + index as u8) as char,
-                )
-            })
-            .collect();
-        paged_picky.modal = picky_inventory_prompt(&mut paged_picky);
-        paged_picky
-            .modal
-            .as_mut()
-            .expect("full picky inventory uses a modal")
-            .offset = MODAL_PAGE_ROWS;
-        assert_eq!(
-            pointer_action_at_cell(&paged_picky, PointerCell { column: 70, row: 0 }),
-            Some(PointerAction::Key('y'))
-        );
-        assert_eq!(
-            pointer_action_at_cell(&paged_picky, PointerCell { column: 70, row: 1 }),
-            Some(PointerAction::Key('z'))
-        );
-        let mut app = pointer_keyboard_app(paged_picky);
-        click_cell(&mut app, PointerCell { column: 70, row: 1 });
-        let paged_picky = app.world().resource::<State>();
-        assert_eq!(paged_picky.pending, None);
-        assert!(
-            paged_picky
-                .game
-                .messages
-                .last()
-                .is_some_and(|line| line.starts_with("z) "))
-        );
-
-        let mut direction_state = state(90_004);
-        direction_state.modal = direction_prompt(&mut direction_state, Pending::ZapDirection(1));
-        assert_eq!(
-            direction_state.modal.as_ref().unwrap().presentation,
-            ModalPresentation::Overlay
-        );
-        let direction_controls = dock_specs(&direction_state, DockMode::Gameplay);
-        for command in ['h', 'j', 'k', 'l', 'y', 'u', 'b', 'n', '\u{1b}'] {
-            assert!(
-                direction_controls
-                    .iter()
-                    .any(|spec| spec.action == DockAction::Command(command))
-            );
-        }
-        let direction_buffer = display(&direction_state);
-        let direction_player = direction_state.game.player.pos;
-        let direction_player_row = DUNGEON_FIRST_ROW + direction_player.y as usize - 1;
-        assert_eq!(
-            direction_buffer[direction_player_row * DISPLAY_WIDTH + direction_player.x as usize],
-            '@'
-        );
-        let start_x = overlay_start_x(direction_state.modal.as_deref().unwrap());
-        assert_eq!(
-            pointer_action_at_cell(
-                &direction_state,
-                PointerCell {
-                    column: start_x,
-                    row: 1,
-                },
-            ),
-            Some(PointerAction::Key('h'))
-        );
-        let player = direction_state.game.player.pos;
-        let target_column = if player.x > 0 { 0 } else { 1 };
-        let expected = if target_column < player.x { 'h' } else { 'l' };
-        assert_eq!(
-            pointer_action_at_cell(
-                &direction_state,
-                PointerCell {
-                    column: target_column as usize,
-                    row: DUNGEON_FIRST_ROW + player.y as usize - 1,
-                },
-            ),
-            Some(PointerAction::Key(expected))
-        );
-
-        let mut identify = state(90_005);
-        identify.pending = Some(Pending::IdentifyGlyph);
-        identify.modal = Some(Modal::inline_prompt("Čto hoćeš opoznati?"));
-        let target = identify.game.player.pos;
-        assert_eq!(
-            pointer_action_at_cell(
-                &identify,
-                PointerCell {
-                    column: target.x as usize,
-                    row: DUNGEON_FIRST_ROW + target.y as usize - 1,
-                },
-            ),
-            Some(PointerAction::Key('@'))
-        );
-    }
-
-    #[test]
-    fn pointer_prompt_answers_options_and_more_are_semantic_actions() {
-        let mut confirm = state(90_006);
-        confirm.pending = Some(Pending::QuitConfirm);
-        confirm.modal = Some(Modal::inline_prompt("Istinno li izhoditi?"));
-        let controls = dock_specs(&confirm, DockMode::Gameplay);
-        assert_eq!(
-            controls
-                .iter()
-                .map(|control| control.action)
-                .collect::<Vec<_>>(),
-            vec![
-                DockAction::Command('y'),
-                DockAction::Command('n'),
-                DockAction::Command('\u{1b}')
-            ]
-        );
-        assert!(
-            display_row(&display(&confirm), EVENT_ROWS - 1)
-                .trim()
-                .is_empty()
-        );
-
-        let mut options = state(90_007);
-        options.pending = Some(Pending::Options(0));
-        options.modal = Some(Modal::full_screen(options_text(
-            &options.game,
-            Some(0),
-            None,
-            None,
-        )));
-        assert!(
-            dock_specs(&options, DockMode::Gameplay)
-                .iter()
-                .any(|spec| spec.action == DockAction::Command('\u{1b}'))
-        );
-        let old = options.game.options.passgo;
-        assert_eq!(
-            pointer_action_at_cell(&options, PointerCell { column: 40, row: 4 }),
-            Some(PointerAction::OptionRow(4))
-        );
-        apply_option_pointer(&mut options, 4);
-        assert_eq!(options.game.options.passgo, !old);
-        apply_option_pointer(&mut options, 7);
-        assert_eq!(options.pending, Some(Pending::Options(7)));
-
-        let mut more = state(90_008);
-        more.pending = Some(Pending::More);
-        more.modal = Some(Modal::full_screen("Torba\n --Dalje--"));
-        let more_actions: Vec<_> = dock_specs(&more, DockMode::Gameplay)
-            .into_iter()
-            .map(|spec| spec.action)
-            .collect();
-        assert!(more_actions.contains(&DockAction::Command(' ')));
-        assert!(more_actions.contains(&DockAction::Command('\u{1b}')));
-        assert_eq!(
-            pointer_action_at_cell(
-                &more,
-                PointerCell {
-                    column: 10,
-                    row: DUNGEON_FIRST_ROW,
-                },
-            ),
-            Some(PointerAction::Key(' '))
-        );
-
-        let mut app = keyboard_app(more);
-        app.world_mut().resource_mut::<InjectedInput>().0 = Some('\u{1b}');
-        app.update();
-        let state = app.world().resource::<State>();
-        assert_eq!(state.pending, None);
-        assert_eq!(state.modal, None);
-    }
-
-    #[test]
-    fn blocking_ui_state_cancels_core_pointer_travel() {
-        let mut initial = state(90_009);
-        let target = seen_passable_neighbor(&initial.game);
-        assert!(initial.game.start_travel(target));
-        initial.pending = Some(Pending::Help);
-        initial.modal = Some(Modal::full_screen(help_text()));
-        let mut app = App::new();
-        app.insert_resource(initial);
-        app.insert_resource(Time::<()>::default());
-        app.insert_resource(PointerTravelCadence::default());
-        app.insert_resource(DockUi::default());
-        app.insert_resource(DockPress::default());
-        app.add_systems(Update, advance_pointer_travel);
-
-        app.update();
-
-        assert!(!app.world().resource::<State>().game.is_traveling());
-    }
-
-    #[test]
-    fn opening_either_palette_cancels_core_pointer_travel() {
-        for (offset, action, expected_mode) in [
-            (0, DockAction::OpenPalette, DockMode::Categories { page: 0 }),
-            (
-                1,
-                DockAction::OpenContextActions,
-                DockMode::ContextActions { page: 0 },
-            ),
-        ] {
-            let mut initial = state(90_050 + offset);
-            let target = seen_passable_neighbor(&initial.game);
-            assert!(initial.game.start_travel(target));
-            let starting_turn = initial.game.turn;
-
-            let mut dock_ui = DockUi::default();
-            let mut injected = InjectedInput::default();
-            apply_dock_action(action, &mut dock_ui, &mut injected, &mut initial);
-            assert_eq!(dock_ui.mode, expected_mode);
-
-            let mut app = App::new();
-            app.insert_resource(initial);
-            app.insert_resource(Time::<()>::default());
-            app.insert_resource(PointerTravelCadence::default());
-            app.insert_resource(dock_ui);
-            app.insert_resource(DockPress::default());
-            app.add_systems(Update, advance_pointer_travel);
-            app.update();
-
-            assert!(!app.world().resource::<State>().game.is_traveling());
-            assert_eq!(
-                app.world().resource::<State>().game.turn,
-                starting_turn,
-                "opening a palette must cancel before another travel step"
-            );
+            assert!(html.contains(&format!("padding-{edge}: env(safe-area-inset-{edge}, 0px)")));
         }
     }
 
@@ -7632,9 +8102,9 @@ mod tests {
         assert_eq!(overwrite.presentation, ModalPresentation::Overlay);
         state.modal = Some(overwrite);
         assert!(
-            dock_specs(&state, DockMode::Gameplay)
+            modal_action_specs(&state)
                 .iter()
-                .any(|spec| spec.action == DockAction::Command('\u{1b}'))
+                .any(|spec| spec.action == TouchAction::Command('\u{1b}'))
         );
         state.modal = None;
 
@@ -7694,9 +8164,9 @@ mod tests {
         let inline_buffer = display(&inline);
         assert!(display_row(&inline_buffer, EVENT_ROWS - 1).contains(marker));
         assert!(
-            dock_specs(&inline, DockMode::Gameplay)
+            modal_action_specs(&inline)
                 .iter()
-                .any(|spec| spec.action == DockAction::Command('\u{1b}'))
+                .any(|spec| spec.action == TouchAction::Command('\u{1b}'))
         );
 
         let overlay_marker = "THIRD-CONTENT-LINE-MUST-REMAIN";
@@ -7707,9 +8177,9 @@ mod tests {
         let overlay_buffer = display(&overlay);
         assert!(display_row(&overlay_buffer, EVENT_ROWS - 1).contains(overlay_marker));
         assert!(
-            dock_specs(&overlay, DockMode::Gameplay)
+            modal_action_specs(&overlay)
                 .iter()
-                .any(|spec| spec.action == DockAction::Command('\u{1b}'))
+                .any(|spec| spec.action == TouchAction::Command('\u{1b}'))
         );
     }
 

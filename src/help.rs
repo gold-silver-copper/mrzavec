@@ -1,7 +1,7 @@
 //! The `?` help screen entries, shared with the language-gate corpus and the
-//! pointer command palette. Help text, palette categories, and compact-dock
-//! labels deliberately live in one table so a new printable command cannot
-//! silently become unreachable by pointer.
+//! pointer command catalog. Help text, catalog categories, and contextual
+//! action labels deliberately live in one table so a new printable command
+//! cannot silently become unreachable by pointer.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandCategory {
@@ -36,7 +36,7 @@ impl CommandCategory {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DockImportance {
+pub enum ActionImportance {
     Utility,
     Fallback,
     Contextual,
@@ -44,7 +44,8 @@ pub enum DockImportance {
 }
 
 pub const COMMANDS_LABEL: &str = "⟨n:komanda:nom:pl:U⟩…";
-pub const CONTEXT_OPTIONS_LABEL: &str = "Možnosti";
+pub const ACTIONS_LABEL: &str = "⟨n:možnosť:nom:pl:U⟩";
+pub const TRAVEL_ACTION_LABEL: &str = "Idti tamo";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HelpEntry {
@@ -52,9 +53,9 @@ pub struct HelpEntry {
     pub description: &'static str,
     pub print: bool,
     pub category: CommandCategory,
-    pub dock_label: Option<&'static str>,
-    pub dock_priority: Option<u8>,
-    pub dock_importance: Option<DockImportance>,
+    pub action_label: Option<&'static str>,
+    pub action_priority: Option<u8>,
+    pub action_importance: Option<ActionImportance>,
 }
 
 impl HelpEntry {
@@ -69,34 +70,34 @@ impl HelpEntry {
             description,
             print,
             category,
-            dock_label: None,
-            dock_priority: None,
-            dock_importance: None,
+            action_label: None,
+            action_priority: None,
+            action_importance: None,
         }
     }
 
-    const fn dock(
+    const fn action(
         command: char,
         description: &'static str,
         category: CommandCategory,
-        dock_label: &'static str,
-        dock_priority: u8,
-        dock_importance: DockImportance,
+        action_label: &'static str,
+        action_priority: u8,
+        action_importance: ActionImportance,
     ) -> Self {
         Self {
             command,
             description,
             print: true,
             category,
-            dock_label: Some(dock_label),
-            dock_priority: Some(dock_priority),
-            dock_importance: Some(dock_importance),
+            action_label: Some(action_label),
+            action_priority: Some(action_priority),
+            action_importance: Some(action_importance),
         }
     }
 }
 
+use ActionImportance::{Contextual, Fallback, Urgent, Utility};
 use CommandCategory::{Combat, Equipment, Explore, Information, Items, System};
-use DockImportance::{Contextual, Fallback, Urgent, Utility};
 
 pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry::new('?', "\tpokazati pomoć", true, Information),
@@ -167,17 +168,47 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         true,
         Explore,
     ),
-    HelpEntry::new(
+    HelpEntry::action(
         'f',
         "<dir>\tboriti sę do ⟨n:smŕť:gen⟩ ili skoro do ⟨n:smŕť:gen⟩",
-        true,
         Combat,
+        "boriti sę <dir>",
+        100,
+        Urgent,
     ),
-    HelpEntry::new('t', "<dir>\tmetnųti něčto", true, Combat),
-    HelpEntry::new('m', "<dir>\tidti i ⟨ničto:gen⟩ ne vzęti", true, Explore),
-    HelpEntry::dock('z', "<dir>\tužiti žezlo", Combat, "žezlo", 40, Contextual),
-    HelpEntry::new('^', "<dir>\topoznati vid ⟨n:pasť:gen⟩", true, Explore),
-    HelpEntry::dock(
+    HelpEntry::action(
+        't',
+        "<dir>\tmetnųti něčto",
+        Combat,
+        "metnųti <dir>",
+        45,
+        Contextual,
+    ),
+    HelpEntry::action(
+        'm',
+        "<dir>\tidti i ⟨ničto:gen⟩ ne vzęti",
+        Explore,
+        "idti <dir> i ⟨ničto:gen⟩ ne vzęti",
+        35,
+        Contextual,
+    ),
+    HelpEntry::action(
+        'z',
+        "<dir>\tužiti žezlo",
+        Combat,
+        "užiti žezlo <dir>",
+        40,
+        Contextual,
+    ),
+    HelpEntry::action(
+        '^',
+        "<dir>\topoznati vid ⟨n:pasť:gen⟩",
+        Explore,
+        "opoznati pasť <dir>",
+        30,
+        Contextual,
+    ),
+    HelpEntry::action(
         's',
         "\tiskati pasť/⟨a:tajny:dvėri:acc:pl⟩ ⟨n:dvėri:acc:pl⟩",
         Explore,
@@ -185,11 +216,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         20,
         Utility,
     ),
-    HelpEntry::dock('>', "\tidti dolu", Explore, "dolu", 90, Urgent),
-    HelpEntry::dock('<', "\tidti gorě", Explore, "gorě", 100, Urgent),
-    HelpEntry::dock('.', "\tčekati jedin hod", Explore, "čekati", 10, Utility),
-    HelpEntry::dock(',', "\tvzęti něčto", Explore, "vzęti", 95, Urgent),
-    HelpEntry::dock(
+    HelpEntry::action('>', "\tidti dolu", Explore, "dolu", 90, Urgent),
+    HelpEntry::action('<', "\tidti gorě", Explore, "gorě", 100, Urgent),
+    HelpEntry::action('.', "\tčekati jedin hod", Explore, "čekati", 10, Utility),
+    HelpEntry::action(',', "\tvzęti něčto", Explore, "vzęti", 95, Urgent),
+    HelpEntry::action(
         'i',
         "\tpokazati ⟨n:torba:acc⟩",
         Items,
@@ -198,11 +229,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         Fallback,
     ),
     HelpEntry::new('I', "\tpokazati jedin prědmet", true, Information),
-    HelpEntry::dock('q', "\tpiti napitȯk", Items, "piti", 60, Contextual),
-    HelpEntry::dock('r', "\tčitati svitȯk", Items, "čitati", 55, Contextual),
-    HelpEntry::dock('e', "\tjesti ⟨n:jeda:acc⟩", Items, "jesti", 50, Contextual),
-    HelpEntry::dock('w', "\tdŕžati orųžje", Equipment, "orųžje", 35, Contextual),
-    HelpEntry::dock(
+    HelpEntry::action('q', "\tpiti napitȯk", Items, "piti", 60, Contextual),
+    HelpEntry::action('r', "\tčitati svitȯk", Items, "čitati", 55, Contextual),
+    HelpEntry::action('e', "\tjesti ⟨n:jeda:acc⟩", Items, "jesti", 50, Contextual),
+    HelpEntry::action('w', "\tdŕžati orųžje", Equipment, "orųžje", 35, Contextual),
+    HelpEntry::action(
         'W',
         "\tnositi ⟨n:brȯnja:acc⟩",
         Equipment,
@@ -210,7 +241,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         35,
         Contextual,
     ),
-    HelpEntry::dock(
+    HelpEntry::action(
         'T',
         "\tsjęti ⟨n:brȯnja:acc⟩",
         Equipment,
@@ -218,7 +249,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         45,
         Contextual,
     ),
-    HelpEntry::dock(
+    HelpEntry::action(
         'P',
         "\tnaděti pŕstenj",
         Equipment,
@@ -226,7 +257,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         35,
         Contextual,
     ),
-    HelpEntry::dock(
+    HelpEntry::action(
         'R',
         "\tsjęti pŕstenj",
         Equipment,
@@ -234,22 +265,45 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         45,
         Contextual,
     ),
-    HelpEntry::new('d', "\tostaviti prědmet", true, Items),
-    HelpEntry::new('c', "\tnazvati prědmet", true, Items),
+    HelpEntry::action('d', "\tostaviti prědmet", Items, "ostaviti", 25, Contextual),
+    HelpEntry::action('c', "\tnazvati prědmet", Items, "nazvati", 20, Contextual),
     HelpEntry::new(
         'a',
         "\tpovtoriti ⟨a:poslědnji:komanda:acc⟩ ⟨n:komanda:acc⟩",
         true,
         System,
     ),
-    HelpEntry::new(')', "\tpokazati orųžje v ⟨n:rųka:loc⟩", true, Information),
-    HelpEntry::new(']', "\tpokazati ⟨n:brȯnja:acc⟩", true, Information),
-    HelpEntry::new('=', "\tpokazati ⟨n:pŕstenj:acc:pl⟩", true, Information),
-    HelpEntry::new(
+    HelpEntry::action(
+        ')',
+        "\tpokazati orųžje v ⟨n:rųka:loc⟩",
+        Information,
+        "orųžje",
+        15,
+        Fallback,
+    ),
+    HelpEntry::action(
+        ']',
+        "\tpokazati ⟨n:brȯnja:acc⟩",
+        Information,
+        "⟨n:brȯnja:acc⟩",
+        14,
+        Fallback,
+    ),
+    HelpEntry::action(
+        '=',
+        "\tpokazati ⟨n:pŕstenj:acc:pl⟩",
+        Information,
+        "⟨n:pŕstenj:acc:pl⟩",
+        13,
+        Fallback,
+    ),
+    HelpEntry::action(
         '@',
         "\tpokazati ⟨a:tvoj:stańje:acc⟩ ⟨n:stańje:acc⟩",
-        true,
         Information,
+        "⟨n:stańje:acc⟩",
+        12,
+        Fallback,
     ),
     HelpEntry::new('D', "\tpokazati, čto uže ⟨v2:znati⟩", true, Information),
     HelpEntry::new('o', "\tpokazati/měnjati ⟨n:opcija:acc:pl⟩", true, System),
@@ -269,11 +323,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry::new('S', "\tshråniti ⟨n:igra:acc⟩", true, System),
     HelpEntry::new('Q', "\tizhod", true, System),
     HelpEntry::new('!', "\totvoriti shell", true, System),
-    HelpEntry::new(
+    HelpEntry::action(
         'F',
         "<dir>\tboriti sę dokolě někto ne ⟨v3:umrěti⟩",
-        true,
         Combat,
+        "boriti sę do ⟨n:smŕť:gen⟩ <dir>",
+        99,
+        Urgent,
     ),
     HelpEntry::new(
         'v',

@@ -812,6 +812,7 @@ fn reg(lemma: &str) -> Option<Lex> {
             lex("rezultat", Masculine, Inanimate),
             lex("pozicija", Feminine, Inanimate),
             lex("opcija", Feminine, Inanimate),
+            lex("možnosť", Feminine, Inanimate),
             lex("komanda", Feminine, Inanimate),
             lex("verzija", Feminine, Inanimate),
             lex("režim", Masculine, Inanimate),
@@ -1514,7 +1515,7 @@ mod corpus {
                 out.push_str(line);
                 out.push_str(".\n");
             }
-            if let Some(label) = entry.dock_label {
+            if let Some(label) = entry.action_label {
                 out.push_str(&speak(label));
                 out.push_str(".\n");
             }
@@ -1525,7 +1526,7 @@ mod corpus {
         }
         out.push_str(&speak(crate::help::COMMANDS_LABEL));
         out.push_str(".\n");
-        out.push_str(&speak(crate::help::CONTEXT_OPTIONS_LABEL));
+        out.push_str(&speak(crate::help::ACTIONS_LABEL));
         out.push_str(".\n");
         std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).ok();
         std::fs::write(

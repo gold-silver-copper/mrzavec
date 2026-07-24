@@ -451,3 +451,8 @@ to the earlier ukrasla report).
 in-game help wording); pokušeńje; poniž; sjęti; pohibel; the page's
 "ne znaje vtorogo pokušeńja" genitive (steen-sanctioned, prose
 register).
+
+**Touch action sheets**: `Idti tamo` is the knowledge-safe exact-destination
+travel label (`idti` + directional `tamo`). The startup hint uses official
+`dotykati`, `karta`, and `pozicija`; ordinary action labels remain sourced from
+the canonical help metadata.
