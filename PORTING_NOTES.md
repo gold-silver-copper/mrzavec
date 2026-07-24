@@ -30,44 +30,42 @@ associated one-line prompt is rendered after the events while remaining
 immediately actionable. Display-only
 capitalization leaves the raw recall buffer unchanged. Terminal tabs and
 modal/help limits are expanded into a fixed 80×26 virtual terminal before
-rendering: three event rows, 22 dungeon rows, and one status row. A separate
-responsive Bevy action dock supplies ordinary context actions and modal
-controls without consuming or overwriting terminal rows. Its complete command
-palette is categorized from structured `HELP_ENTRIES` metadata and excludes
-only non-command explanation rows and keyboard-only run variants. The dock and
-terminal share one screen-layout calculation: the interactive rail follows the
-rendered map width, normal gameplay remains one stable row, and prompt rows are
-added only when their controls cannot fit. Context and command palettes are
-map-aligned overlays, so opening them does not change terminal scale or pointer
-mapping. Explicitly paginated menus and modal views retain their Space-driven
-`--More--` behavior.
+rendering: three event rows, 22 dungeon rows, and one status row. The terminal
+always scales and centers in the complete safe-area-adjusted viewport. Temporary
+Bevy action sheets supply context and modal controls without consuming or
+overwriting terminal rows, so opening, closing, or paging a sheet cannot change
+terminal scale or pointer mapping. The complete command catalog is categorized
+from structured `HELP_ENTRIES` metadata and excludes only non-command
+explanation rows and keyboard-only run variants. Explicitly paginated menus and
+modal views retain their Space-driven `--More--` behavior.
 
 Pointer input is a deliberate extension beyond Rogue 5.4.5. Bevy mouse and
 touch events share the terminal's calculated origin and scale on native and
-WASM; there is no DOM input layer. Real Bevy buttons in the map-aligned dock
-remain at least 44 logical pixels high while the 80-column terminal scales
-independently. The ordinary dock ranks location and inventory actions using
-shared `HELP_ENTRIES` importance and priority metadata. Urgent inverse-video
-actions lead at the far left, followed by progressively less relevant actions;
-Search and Wait are ordinary low-priority utilities. Capacity is calculated
-from the rendered terminal width, with the final two columns permanently
-reserved for `Možnosti` and
-`Komandy…`. Commands that do not fit move, without duplication, into the
-paginated `Možnosti` chooser; the complete category palette remains reachable
-through the far-right `Komandy…` control. Both palettes use breadcrumbs and
-fixed navigation positions and intercept pointer input without moving the map
-underneath them. Dock buttons arm on pointer-down but inject an original
-command character only after release inside the same control; leaving the
-control cancels the action. They never call simulation handlers directly.
-Item and option choices use paginated, map-aligned Bevy overlays with 44-pixel
-targets while preserving their existing prompt-state and command-injection
-paths. Direction, answer, ring-hand, pagination, and cancel controls replace
-the ordinary dock during prompts. Direction prompts also
-retain their remembered map overlay and map-relative selection. Core-owned tap
-travel recomputes an eight-direction BFS over already-seen passable cells and
-executes one ordinary move per step. It cancels on a second tap, damage, traps,
-blocking UI, displaced/blocked movement, or a newly visible monster. Original
-keyboard commands, including both automatic-run families, are unchanged.
+WASM; there is no DOM input layer and no persistent gameplay dock. Tapping `@`
+or the status row opens player actions. Tapping another dungeon cell opens an
+exact-tile sheet and a single sparse cell outline. The sheet only consults a
+core-owned knowledge-safe view: travel and move-without-pickup require remembered
+passable terrain, fight requires an adjacent visible monster, and trap
+identification never checks whether a hidden trap exists. The displayed glyph
+is captured when the sheet opens for identification.
+
+Real Bevy buttons remain at least 44 logical pixels high. Sheets use one or two
+columns, never exceed half the viewport, and page their content while leaving
+the terminal fixed. Tile sheets use the opposite viewport half when necessary
+to keep the selected-cell outline visible. `HELP_ENTRIES` remains the authority
+for labels, category, importance, and priority, and `Komandy…` reaches every
+printable command.
+Pointer-down arms a button, release inside activates it, and leaving the control
+cancels it. Outside taps close without retargeting the map. Multi-step
+throw/zap/fight/move/trap/glyph actions inject their command first and defer the
+direction or glyph until the original keyboard state machine reaches the
+matching prompt on a later reactive redraw. Item and option prompts use the
+same paginated action-sheet surface. Core-owned travel recomputes an
+eight-direction BFS over already-seen passable cells and executes one ordinary
+move per step after the user selects the explicit travel action. It cancels on
+new input, damage, traps, blocking UI, displaced/blocked movement, or a newly
+visible monster. Original keyboard commands, including both automatic-run
+families, are unchanged.
 
 The three historical inventory display strategies are explicit presentation
 states. Clear-screen is the default on the Bevy display (which always supports
@@ -120,9 +118,9 @@ uses a browser-safe `player` name and the logical save/score slots `default` and
 seeded game. The host page supplies a responsive `#mrzavec` canvas whose
 explicit parent size is independent of the canvas child. Bevy fits its window
 to that parent after CSS safe-area insets have removed unusable browser space.
-The fixed 80×26 terminal scales uniformly into the remaining area, and its
-rendered width and origin directly determine the dock rail. Native uses the
-same layout in a resizable window.
+The fixed 80×26 terminal scales uniformly into the complete remaining area.
+Temporary action sheets are sized from its rendered width and overlay it.
+Native uses the same layout in a resizable window.
 Explicit `S` remains the authoritative save-and-stop path. No unload or
 visibility checkpoint is created because browser lifecycle delivery is not
 reliable and a reusable background checkpoint would enable save scumming.

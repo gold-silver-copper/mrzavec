@@ -415,6 +415,14 @@ struct TravelSnapshot {
     visible_monsters: HashSet<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerTileView {
+    pub in_bounds: bool,
+    pub displayed_glyph: char,
+    pub known_passable: bool,
+    pub visible_monster: bool,
+}
+
 impl Game {
     pub fn new(seed: u64) -> Self {
         let mut rng = GameRng::new(seed);
@@ -435,10 +443,10 @@ impl Game {
             floor_items: vec![],
             messages: vec![
                 "dobro ⟨lp:dojdti:m:pl⟩ v ⟨n:temnica:acc:pl:U⟩ ⟨n:pohibel:gen:U⟩".into(),
+                "⟨vim:dotykati⟩ @ za ⟨n:možnosť:acc:pl⟩; ⟨vim:dotykati⟩ ⟨n:karta:acc⟩ za ⟨n:možnosť:acc:pl⟩ ⟨n:pozicija:gen⟩".into(),
             ],
-            message_serial: 1,
-            recall_message: "dobro ⟨lp:dojdti:m:pl⟩ v ⟨n:temnica:acc:pl:U⟩ ⟨n:pohibel:gen:U⟩"
-                .into(),
+            message_serial: 2,
+            recall_message: "⟨vim:dotykati⟩ @ za ⟨n:možnosť:acc:pl⟩; ⟨vim:dotykati⟩ ⟨n:karta:acc⟩ za ⟨n:možnosť:acc:pl⟩ ⟨n:pozicija:gen⟩".into(),
             turn: 0,
             end: EndState::Playing,
             death_cause: None,
@@ -809,11 +817,7 @@ impl Game {
     /// and every intermediate tile must already be known to the player; the
     /// route never consults unseen terrain.
     pub fn start_travel(&mut self, destination: Pos) -> bool {
-        if self.end != EndState::Playing || destination == self.player.pos {
-            self.travel_target = None;
-            return false;
-        }
-        if self.travel_first_step(destination).is_none() {
+        if !self.can_travel_to(destination) {
             self.travel_target = None;
             return false;
         }
@@ -829,6 +833,31 @@ impl Game {
 
     pub fn is_traveling(&self) -> bool {
         self.travel_target.is_some()
+    }
+
+    /// Return whether pointer travel can currently begin without exposing any
+    /// dungeon knowledge that is not already visible or remembered.
+    pub fn can_travel_to(&self, destination: Pos) -> bool {
+        self.end == EndState::Playing
+            && destination != self.player.pos
+            && self.travel_first_step(destination).is_some()
+    }
+
+    /// The knowledge-safe facts needed to construct a contextual tile menu.
+    pub fn pointer_tile_view(&self, pos: Pos) -> PointerTileView {
+        let in_bounds = crate::map::Map::in_bounds(pos);
+        let displayed_glyph = if in_bounds { self.glyph_at(pos) } else { ' ' };
+        PointerTileView {
+            in_bounds,
+            displayed_glyph,
+            known_passable: self.travel_tile_known(pos),
+            visible_monster: in_bounds
+                && self.monsters.iter().any(|monster| {
+                    monster.pos == pos
+                        && (self.can_see_monster(monster) || self.player.conditions.detect_monsters)
+                        && displayed_glyph.is_ascii_uppercase()
+                }),
+        }
     }
 
     fn travel_snapshot(&self) -> TravelSnapshot {
