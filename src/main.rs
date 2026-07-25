@@ -586,6 +586,7 @@ struct ArmedMapClick {
     target: Pos,
     depth: u32,
     canceled: bool,
+    suppress_until: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3249,6 +3250,21 @@ fn complete_map_click(
     }
 }
 
+fn select_map_target(target: Pos, depth: u32, action_ui: &mut ResMut<ActionUi>, state: &State) {
+    let next_mode = ActionMenuMode::Context {
+        context: ActionContext::Tile {
+            target,
+            displayed_glyph: state.game.glyph_at(target),
+        },
+        page: 0,
+    };
+    if action_ui.mode != next_mode || action_ui.context_depth != Some(depth) {
+        let action_ui = action_ui.as_mut();
+        action_ui.mode = next_mode;
+        action_ui.context_depth = Some(depth);
+    }
+}
+
 fn pointer_input(input: MapPointerInput, state: MapPointerState) {
     let MapPointerInput {
         mouse_buttons,
@@ -3294,18 +3310,63 @@ fn pointer_input(input: MapPointerInput, state: MapPointerState) {
         {
             armed.canceled = true;
         }
-        if mouse_buttons.just_released(MouseButton::Left) {
+        if armed.canceled {
+            let cancel_travel = armed.suppress_until.is_some();
+            clicks.clear();
+            if cancel_travel && state.game.is_traveling() {
+                state.game.cancel_travel();
+            }
+        } else if mouse_buttons.just_released(MouseButton::Left) {
             clicks.armed = None;
-            if !armed.canceled && cursor_target == Some(armed.target) {
-                complete_map_click(
-                    armed.target,
-                    armed.depth,
-                    now,
-                    &mut clicks,
-                    &mut action_ui,
-                    &mut deferred,
-                    &mut state,
-                );
+            if cursor_target == Some(armed.target) {
+                let suppressed = armed
+                    .suppress_until
+                    .is_some_and(|expires_at| now <= expires_at);
+                if !suppressed {
+                    let completes_map_click = if armed.suppress_until.is_some() {
+                        clicks.completed = None;
+                        clicks.suppressed = None;
+                        if state.game.is_traveling() {
+                            state.game.cancel_travel();
+                        }
+                        if armed.target == state.game.player.pos {
+                            clicks.clear();
+                            action_ui.mode = ActionMenuMode::Context {
+                                context: ActionContext::Player,
+                                page: 0,
+                            };
+                            action_ui.context_depth = Some(state.game.depth);
+                            false
+                        } else {
+                            select_map_target(
+                                armed.target,
+                                armed.depth,
+                                &mut action_ui,
+                                state.as_ref(),
+                            );
+                            true
+                        }
+                    } else {
+                        true
+                    };
+                    if completes_map_click {
+                        complete_map_click(
+                            armed.target,
+                            armed.depth,
+                            now,
+                            &mut clicks,
+                            &mut action_ui,
+                            &mut deferred,
+                            &mut state,
+                        );
+                    }
+                }
+            } else {
+                let cancel_travel = armed.suppress_until.is_some();
+                clicks.clear();
+                if cancel_travel && state.game.is_traveling() {
+                    state.game.cancel_travel();
+                }
             }
         } else {
             clicks.armed = Some(armed);
@@ -3322,7 +3383,8 @@ fn pointer_input(input: MapPointerInput, state: MapPointerState) {
             state.game.cancel_travel();
         }
     }
-    if !mouse_buttons.just_pressed(MouseButton::Left) && touch_position.is_none() {
+    let mouse_press = mouse_buttons.just_pressed(MouseButton::Left) && touch_position.is_none();
+    if !mouse_press && touch_position.is_none() {
         return;
     }
     if action_press.armed.is_some() {
@@ -3344,20 +3406,24 @@ fn pointer_input(input: MapPointerInput, state: MapPointerState) {
         row: DUNGEON_FIRST_ROW + state.game.player.pos.y as usize - 1,
     };
 
-    if mouse_buttons.just_pressed(MouseButton::Left)
-        && let Some(suppressed) = clicks.suppressed
-    {
+    if mouse_press && let Some(suppressed) = clicks.suppressed {
         let target = dungeon_pos_at_cell(cell);
         if now <= suppressed.expires_at
             && suppressed.depth == state.game.depth
             && target == Some(suppressed.target)
         {
+            clicks.armed = Some(ArmedMapClick {
+                target: suppressed.target,
+                depth: suppressed.depth,
+                canceled: false,
+                suppress_until: Some(suppressed.expires_at),
+            });
             return;
         }
         clicks.suppressed = None;
     }
     if screen.action_sheet.is_some() {
-        let same_selected_mouse_click = mouse_buttons.just_pressed(MouseButton::Left)
+        let same_selected_mouse_click = mouse_press
             && dungeon_pos_at_cell(cell)
                 .is_some_and(|target| selected_tile_target(action_ui.mode) == Some(target))
             && action_ui.context_depth == Some(state.game.depth);
@@ -3381,7 +3447,7 @@ fn pointer_input(input: MapPointerInput, state: MapPointerState) {
         clicks.clear();
         return;
     };
-    if mouse_buttons.just_pressed(MouseButton::Left) {
+    if mouse_press {
         if clicks.completed.is_some_and(|completed| {
             completed.target != target
                 || completed.depth != state.game.depth
@@ -3393,21 +3459,12 @@ fn pointer_input(input: MapPointerInput, state: MapPointerState) {
             target,
             depth: state.game.depth,
             canceled: false,
+            suppress_until: None,
         });
     } else {
         clicks.clear();
     }
-    let next_mode = ActionMenuMode::Context {
-        context: ActionContext::Tile {
-            target,
-            displayed_glyph: state.game.glyph_at(target),
-        },
-        page: 0,
-    };
-    if action_ui.mode != next_mode || action_ui.context_depth != Some(state.game.depth) {
-        action_ui.mode = next_mode;
-        action_ui.context_depth = Some(state.game.depth);
-    }
+    select_map_target(target, state.game.depth, &mut action_ui, state.as_ref());
 }
 
 fn advance_automation(
@@ -3416,11 +3473,18 @@ fn advance_automation(
     mut state: ResMut<State>,
     action_ui: Res<ActionUi>,
     action_press: Res<ActionPress>,
+    map_clicks: Res<MapClickHistory>,
 ) {
     if !state.game.is_traveling() {
         if cadence.active {
             cadence.reset();
         }
+        return;
+    }
+    if map_clicks
+        .armed
+        .is_some_and(|click| click.suppress_until.is_some())
+    {
         return;
     }
     if action_press.armed.is_some()
@@ -6592,6 +6656,7 @@ mod tests {
         app.insert_resource(AutomationCadence::default());
         app.insert_resource(ActionUi::default());
         app.insert_resource(ActionPress::default());
+        app.insert_resource(MapClickHistory::default());
         app.add_systems(Update, advance_automation);
 
         app.update();
@@ -6988,6 +7053,142 @@ mod tests {
     }
 
     #[test]
+    fn suppression_candidate_completed_after_deadline_cancels_without_an_automation_step() {
+        let mut initial = state(9_100_021);
+        initial.game.monsters.clear();
+        let target = seen_travel_target(&initial.game, 2).expect("known travel target");
+        let turn = initial.game.turn;
+        let mut app = selected_tile_click_app(initial, target);
+        let cell = PointerCell {
+            column: target.x as usize,
+            row: DUNGEON_FIRST_ROW + target.y as usize - 1,
+        };
+        let position = terminal_cell_position(&app, cell);
+
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(400));
+        tap_terminal_cell(&mut app, cell);
+        assert!(app.world().resource::<State>().game.is_traveling());
+
+        app.world_mut().resource_mut::<ScreenLayout>().action_sheet = None;
+        app.insert_resource(AutomationCadence {
+            active: true,
+            remaining: Duration::ZERO,
+        });
+        app.add_systems(Update, advance_automation.after(pointer_input));
+
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(90));
+        set_test_button_cursor(&mut app, position);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert_eq!(
+            app.world().resource::<State>().game.turn,
+            turn,
+            "automation pauses while a possible gesture tail is held"
+        );
+        assert!(
+            app.world()
+                .resource::<MapClickHistory>()
+                .armed
+                .is_some_and(|click| click.suppress_until.is_some())
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(20));
+        app.update();
+        assert_eq!(
+            app.world().resource::<State>().game.turn,
+            turn,
+            "crossing the deadline while held must not allow an automatic turn"
+        );
+        assert!(app.world().resource::<State>().game.is_traveling());
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+
+        assert!(
+            !app.world().resource::<State>().game.is_traveling(),
+            "a click completed after the deadline cancels travel normally"
+        );
+        assert_eq!(app.world().resource::<State>().game.turn, turn);
+        assert_eq!(
+            app.world().resource::<ActionUi>().mode,
+            context_mode(ActionContext::Tile {
+                target,
+                displayed_glyph: app.world().resource::<State>().game.glyph_at(target),
+            })
+        );
+        let clicks = app.world().resource::<MapClickHistory>();
+        assert!(clicks.armed.is_none());
+        assert!(clicks.suppressed.is_none());
+        assert_eq!(clicks.completed.map(|click| click.target), Some(target));
+    }
+
+    #[test]
+    fn dragging_a_suppression_candidate_cancels_travel_and_clears_click_history() {
+        let mut initial = state(9_100_021);
+        initial.game.monsters.clear();
+        let target = seen_travel_target(&initial.game, 2).expect("known travel target");
+        let mut app = selected_tile_click_app(initial, target);
+        let cell = PointerCell {
+            column: target.x as usize,
+            row: DUNGEON_FIRST_ROW + target.y as usize - 1,
+        };
+        let other = PointerCell {
+            column: if cell.column + 1 < DISPLAY_WIDTH {
+                cell.column + 1
+            } else {
+                cell.column - 1
+            },
+            row: cell.row,
+        };
+        let target_position = terminal_cell_position(&app, cell);
+        let other_position = terminal_cell_position(&app, other);
+
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(400));
+        tap_terminal_cell(&mut app, cell);
+        assert!(app.world().resource::<State>().game.is_traveling());
+        app.world_mut().resource_mut::<ScreenLayout>().action_sheet = None;
+
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(50));
+        set_test_button_cursor(&mut app, target_position);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+
+        set_test_button_cursor(&mut app, other_position);
+        app.update();
+
+        assert!(
+            !app.world().resource::<State>().game.is_traveling(),
+            "leaving the target disqualifies suppression and cancels travel"
+        );
+        let clicks = app.world().resource::<MapClickHistory>();
+        assert!(clicks.armed.is_none());
+        assert!(clicks.completed.is_none());
+        assert!(clicks.suppressed.is_none());
+    }
+
+    #[test]
     fn double_click_does_not_offer_hidden_exact_travel_through_a_visible_monster() {
         let mut initial = state(9_100_026);
         initial.game.monsters.clear();
@@ -7157,6 +7358,73 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_touch_and_mouse_input_does_not_create_mouse_click_history() {
+        let initial = state(9_100_030);
+        let target = seen_passable_neighbor(&initial.game);
+        let mut app = pointer_context_app(initial);
+        let cell = PointerCell {
+            column: target.x as usize,
+            row: DUNGEON_FIRST_ROW + target.y as usize - 1,
+        };
+        let position = terminal_cell_position(&app, cell);
+        let window = {
+            let mut windows = app
+                .world_mut()
+                .query_filtered::<Entity, With<PrimaryWindow>>();
+            windows
+                .single(app.world())
+                .expect("one primary test window")
+        };
+
+        set_test_button_cursor(&mut app, position);
+        app.world_mut().write_message(TouchInput {
+            phase: TouchPhase::Started,
+            position,
+            window,
+            force: None,
+            id: 30,
+        });
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+
+        {
+            let clicks = app.world().resource::<MapClickHistory>();
+            assert!(clicks.armed.is_none());
+            assert!(clicks.completed.is_none());
+        }
+
+        app.world_mut().write_message(TouchInput {
+            phase: TouchPhase::Ended,
+            position,
+            window,
+            force: None,
+            id: 30,
+        });
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+
+        tap_terminal_cell(&mut app, cell);
+        assert!(
+            !app.world().resource::<State>().game.is_traveling(),
+            "a later mouse click must be the first click of a new pair"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<MapClickHistory>()
+                .completed
+                .map(|click| click.target),
+            Some(target)
+        );
+    }
+
+    #[test]
     fn unavailable_second_click_does_not_recalculate_an_unchanged_sheet() {
         let mut initial = state(9_100_028);
         initial.game.monsters.clear();
@@ -7201,6 +7469,7 @@ mod tests {
                 target,
                 depth,
                 canceled: false,
+                suppress_until: None,
             }),
             completed: Some(CompletedMapClick {
                 target,
@@ -7253,7 +7522,7 @@ mod tests {
         dragged
             .world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
-            .clear();
+            .clear_just_pressed(MouseButton::Left);
         let other = PointerCell {
             column: if cell.column + 1 < DISPLAY_WIDTH {
                 cell.column + 1
@@ -7272,6 +7541,24 @@ mod tests {
             .release(MouseButton::Left);
         dragged.update();
         assert!(!dragged.world().resource::<State>().game.is_traveling());
+        dragged
+            .world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+
+        tap_terminal_cell(&mut dragged, cell);
+        assert!(
+            !dragged.world().resource::<State>().game.is_traveling(),
+            "a click after a canceled second click must start a fresh pair"
+        );
+        assert_eq!(
+            dragged
+                .world()
+                .resource::<MapClickHistory>()
+                .completed
+                .map(|click| click.target),
+            Some(target)
+        );
     }
 
     #[test]
