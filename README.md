@@ -3,7 +3,9 @@
 Mrzavec is a Rust/Bevy rewrite of Rogue 5.4.5. The game simulation is kept in
 ordinary serializable Rust data structures and the Bevy application presents it
 as an 80-column display with a three-row event stream, Rogue's 22-row dungeon
-view, the status row, and context-sensitive touch action sheets.
+view, the status row, and context-sensitive touch action sheets. On landscape
+viewports the same content is rearranged into the map on the left and a text
+sidebar on the right.
 
 ## Build and run
 
@@ -45,12 +47,26 @@ module:
 
 The Bevy app targets `#mrzavec` and prevents browser default key handling while
 the game has focus. Give the canvas parent an explicit responsive width and
-height. Bevy fits the canvas to that parent, scales the fixed 80×26 terminal
-into the full safe-area-adjusted canvas. Action sheets overlay the terminal
-without rescaling or recentering it; tile sheets choose the opposite half of
-the viewport so the selected-cell outline remains visible. In a single-page app,
+height. Bevy fits the canvas to that parent and scales the terminal into the
+full safe-area-adjusted canvas. Action sheets overlay the terminal without
+rescaling or recentering it; tile sheets choose the opposite half of the
+viewport so the selected-cell outline remains visible. In a single-page app,
 mount the canvas before importing/initializing the package and initialize it
 only once.
+
+The arrangement is chosen from the canvas dimensions alone — never from device
+type, user agent, or touch capability, so a resized native window crosses the
+boundary exactly like a browser rotation:
+
+- **Stacked** is Rogue's 3/22/1 partition in an 80×26 terminal.
+- **Landscape** puts the 80×22 map on the left and a 20-, 24-, or 32-column
+  text sidebar on the right, with one blank gutter between them.
+
+The widest sidebar whose map scale stays within 8% of what stacked would
+achieve is chosen, otherwise the layout stays stacked; a hysteresis band keeps
+dragging a window edge from flapping between the two. Landscape needs roughly
+1360 logical pixels of canvas width to render at full scale, so a host page that
+caps its frame narrower than that will stay stacked at every window size.
 
 During normal play there is no persistent touch chrome. Tap the player `@` or
 the status row for player actions, or tap another dungeon cell for
@@ -67,6 +83,29 @@ Ordinary gameplay events are combined into a sentence stream and wrapped over
 the three rows at the top. When the stream overflows, the newest three rows stay
 visible without pausing for Space. Explicitly paginated menus and modal views
 still use Space for `--More--`.
+
+In the landscape sidebar that same stream is joined by the messages already
+shown, filling the column above the status block. This is a view of what has
+already been displayed: message collection, ordering, and `--More--` pacing are
+identical in both arrangements, and nothing still behind a `--More--` gate
+appears early. The sidebar also spells the status fields out one per line —
+`Stųpenj`, `Zlåto`, `Zdråvje`, `Sila`, `Brȯnja`, `Izkušeńje` — where the stacked
+row keeps Rogue's abbreviations, which are all that fit in 80 columns. The
+values are formatted by one shared implementation, so the two can never disagree.
+
+Modals — the `?` help, the clear-screen inventory, the death and score screens —
+are a full page that replaces the map, so they always render as the classic 80×26
+terminal whatever the arrangement, and their line capacity and pagination are
+unchanged.
+
+On touch, pinch with two fingers to zoom the map, and drag with one finger to
+pan once zoomed past fit. At fit zoom a one-finger touch behaves exactly as it
+always has; past fit, a drag under 10 logical pixels is still a tap. Zoom scales
+only the map: the sidebar, the action sheets, and the modals keep their size and
+their 44-pixel targets. The view follows the player when automatic movement would
+carry them off a zoomed screen, and returns to fit on a new level or a change of
+arrangement. Zoom is a view control — it never changes what is known, remembered,
+or visible.
 
 The browser uses `localStorage` rather than server files. `file` and `score`
 options are logical local slots (`default` and `local` initially), and the
@@ -118,8 +157,8 @@ known and safely reachable, travel finishes there, otherwise it stops on the
 closest reachable known-safe tile. Exploration stops for input, visible
 monsters or newly discovered objects, stairs, or traps, messages, damage,
 blocking or displacement, unsafe player conditions, level changes, and game
-end. Unseen terrain, hidden traps, invisible monsters, and secret passages do
-not influence route selection.
+end. Unseen terrain, hidden traps, and invisible monsters do not influence route
+selection.
 Exact travel and both exploration modes share one automatic-movement cadence.
 Only active automation requests the roughly 60 Hz reactive wakeup; after it
 stops, the game returns to its normal 100 ms reactive wait without continuous

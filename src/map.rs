@@ -32,11 +32,7 @@ pub enum Terrain {
     Floor,
     Passage,
     Door,
-    SecretDoor,
-    SecretPassage,
     Stairs,
-    SecretDoorHorizontal,
-    SecretDoorVertical,
 }
 
 impl Terrain {
@@ -48,28 +44,12 @@ impl Terrain {
             Self::Floor => '.',
             Self::Passage => '#',
             Self::Door => '+',
-            Self::SecretDoor | Self::SecretDoorVertical => wall_glyph(),
-            Self::SecretDoorHorizontal => '-',
-            Self::SecretPassage => ' ',
             Self::Stairs => '%',
         }
     }
     pub fn passable(self) -> bool {
-        !matches!(
-            self,
-            Self::Void
-                | Self::WallHorizontal
-                | Self::WallVertical
-                | Self::SecretDoor
-                | Self::SecretPassage
-                | Self::SecretDoorHorizontal
-                | Self::SecretDoorVertical
-        )
+        !matches!(self, Self::Void | Self::WallHorizontal | Self::WallVertical)
     }
-}
-
-const fn wall_glyph() -> char {
-    '|'
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -49,7 +49,7 @@ pub(crate) fn generate_layout(rng: &mut GameRng, depth: u32) -> Level {
     for id in 0..9u8 {
         dig_room(&mut level, id, depth, rng);
     }
-    dig_passages(&mut level, depth, rng);
+    dig_passages(&mut level, rng);
     level
 }
 
@@ -152,14 +152,14 @@ pub(crate) fn dig_room(level: &mut Level, id: u8, depth: u32, rng: &mut GameRng)
         gold_value: 0,
     };
     if maze {
-        carve_maze(&mut level.map, &room, depth, rng)
+        carve_maze(&mut level.map, &room, rng)
     } else if !gone {
         carve_room(&mut level.map, &room);
     }
     level.rooms[id as usize] = room;
 }
 
-pub(crate) fn dig_passages(level: &mut Level, depth: u32, rng: &mut GameRng) {
+pub(crate) fn dig_passages(level: &mut Level, rng: &mut GameRng) {
     const ADJACENT: [[bool; 9]; 9] = [
         [false, true, false, true, false, false, false, false, false],
         [true, false, true, false, true, false, false, false, false],
@@ -195,7 +195,6 @@ pub(crate) fn dig_passages(level: &mut Level, depth: u32, rng: &mut GameRng) {
                 current,
                 next,
                 provisional_passage,
-                depth,
                 rng,
             );
             provisional_passage = provisional_passage.wrapping_add(1);
@@ -231,7 +230,6 @@ pub(crate) fn dig_passages(level: &mut Level, depth: u32, rng: &mut GameRng) {
                 from,
                 to,
                 provisional_passage,
-                depth,
                 rng,
             );
             provisional_passage = provisional_passage.wrapping_add(1);
@@ -291,15 +289,7 @@ pub(crate) fn finish_level(
 /// connected corridor networks, including their doors and maze-room passages.
 fn number_passage_components(map: &mut Map, rooms: &[Room]) -> Vec<Vec<Pos>> {
     fn numerable(terrain: Terrain) -> bool {
-        matches!(
-            terrain,
-            Terrain::Passage
-                | Terrain::SecretPassage
-                | Terrain::Door
-                | Terrain::SecretDoor
-                | Terrain::SecretDoorHorizontal
-                | Terrain::SecretDoorVertical
-        )
+        matches!(terrain, Terrain::Passage | Terrain::Door)
     }
 
     fn number_from(map: &mut Map, pos: Pos, passage: u8, exits: &mut Vec<Pos>) {
@@ -312,13 +302,7 @@ fn number_passage_components(map: &mut Map, rooms: &[Room]) -> Vec<Vec<Pos>> {
         if cell.passage.is_some() || !numerable(cell.terrain) {
             return;
         }
-        if matches!(
-            cell.terrain,
-            Terrain::Door
-                | Terrain::SecretDoor
-                | Terrain::SecretDoorHorizontal
-                | Terrain::SecretDoorVertical
-        ) {
+        if cell.terrain == Terrain::Door {
             exits.push(pos);
         }
         map.get_mut(pos).expect("numbered passage cell").passage = Some(passage);
@@ -375,7 +359,7 @@ fn find_floor_position(
     None
 }
 
-fn carve_maze(map: &mut Map, room: &Room, depth: u32, rng: &mut GameRng) {
+fn carve_maze(map: &mut Map, room: &Room, rng: &mut GameRng) {
     let min_x = room.top_left.x;
     let min_y = room.top_left.y;
     // `do_maze` treats r_max as an inclusive coordinate bound, unlike normal
@@ -386,7 +370,7 @@ fn carve_maze(map: &mut Map, room: &Room, depth: u32, rng: &mut GameRng) {
     let start_x = min_x + (rng.rnd(room.width as u32) as i32 / 2) * 2;
     let start = Pos::new(start_x, start_y);
     let mut stack = vec![start];
-    put_passage(map, start, 0, depth, rng);
+    put_passage(map, start, 0);
     if let Some(c) = map.get_mut(start) {
         c.room = Some(room.id)
     }
@@ -412,7 +396,7 @@ fn carve_maze(map: &mut Map, room: &Room, depth: u32, rng: &mut GameRng) {
             continue;
         };
         for p in [at.offset(dx, dy), next] {
-            put_passage(map, p, 0, depth, rng);
+            put_passage(map, p, 0);
             if let Some(c) = map.get_mut(p) {
                 c.room = Some(room.id)
             }
@@ -447,7 +431,6 @@ fn carve_connection(
     a: usize,
     b: usize,
     passage: u8,
-    depth: u32,
     rng: &mut GameRng,
 ) {
     let a = rooms[a].clone();
@@ -480,19 +463,19 @@ fn carve_connection(
     if !to.gone {
         rooms[to.id as usize].exits.push(end);
     }
-    open_endpoint(map, start, from, passage, depth, rng);
-    open_endpoint(map, end, to, passage, depth, rng);
+    open_endpoint(map, start, from, passage);
+    open_endpoint(map, end, to, passage);
     let mut current = start;
     while distance > 0 {
         current = current.offset(delta.0, delta.1);
         if distance == turn_spot {
             while turn_distance > 0 {
-                put_passage(map, current, passage, depth, rng);
+                put_passage(map, current, passage);
                 current = current.offset(turn_delta.0, turn_delta.1);
                 turn_distance -= 1;
             }
         }
-        put_passage(map, current, passage, depth, rng);
+        put_passage(map, current, passage);
         distance -= 1;
     }
     // The C routine merely prints "connectivity problem" when adjacent room
@@ -506,7 +489,7 @@ fn carve_connection(
             (0, (end.y - current.y).signum())
         };
         current = current.offset(dx, dy);
-        put_passage(map, current, passage, depth, rng);
+        put_passage(map, current, passage);
     }
 }
 
@@ -528,9 +511,9 @@ fn side_point(map: &Map, room: &Room, horizontal: bool, far_side: bool, rng: &mu
     for _ in 0..10_000 {
         let candidate = candidates[rng.rnd(candidates.len() as u32) as usize];
         if !room.maze
-            || map.get(candidate).is_some_and(|cell| {
-                matches!(cell.terrain, Terrain::Passage | Terrain::SecretPassage)
-            })
+            || map
+                .get(candidate)
+                .is_some_and(|cell| cell.terrain == Terrain::Passage)
         {
             return candidate;
         }
@@ -538,38 +521,23 @@ fn side_point(map: &Map, room: &Room, horizontal: bool, far_side: bool, rng: &mu
     candidates[0]
 }
 
-fn open_endpoint(map: &mut Map, pos: Pos, room: &Room, passage: u8, depth: u32, rng: &mut GameRng) {
+fn open_endpoint(map: &mut Map, pos: Pos, room: &Room, passage: u8) {
     if room.gone {
-        put_passage(map, pos, passage, depth, rng);
+        put_passage(map, pos, passage);
     } else if !room.maze {
-        let secret = rng.rnd(10) + 1 < depth && rng.rnd(5) == 0;
+        // Every room endpoint is an ordinary door. Rogue 5.4.5 rolled a
+        // depth-scaled chance of a secret door here; mrzavec does not hide
+        // terrain at all, so there is nothing to search a wall for.
         let cell = map.get_mut(pos).expect("room endpoint in bounds");
-        let already_secret = matches!(
-            cell.terrain,
-            Terrain::SecretDoor | Terrain::SecretDoorHorizontal | Terrain::SecretDoorVertical
-        );
-        cell.terrain = if secret || already_secret {
-            if pos.y == room.top_left.y || pos.y == room.top_left.y + room.height - 1 {
-                Terrain::SecretDoorHorizontal
-            } else {
-                Terrain::SecretDoorVertical
-            }
-        } else {
-            Terrain::Door
-        };
+        cell.terrain = Terrain::Door;
         cell.room = Some(room.id);
         cell.passage = Some(passage);
     }
 }
 
-fn put_passage(map: &mut Map, pos: Pos, passage: u8, depth: u32, rng: &mut GameRng) {
-    let secret = rng.rnd(10) + 1 < depth && rng.rnd(40) == 0;
+fn put_passage(map: &mut Map, pos: Pos, passage: u8) {
     if let Some(cell) = map.get_mut(pos) {
-        cell.terrain = if secret || cell.terrain == Terrain::SecretPassage {
-            Terrain::SecretPassage
-        } else {
-            Terrain::Passage
-        };
+        cell.terrain = Terrain::Passage;
         cell.passage = Some(passage);
     }
 }
@@ -591,17 +559,7 @@ mod tests {
                 }
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let n = p.offset(dx, dy);
-                    if l.map.get(n).is_some_and(|c| {
-                        c.terrain.passable()
-                            || matches!(
-                                c.terrain,
-                                Terrain::SecretPassage
-                                    | Terrain::SecretDoor
-                                    | Terrain::SecretDoorHorizontal
-                                    | Terrain::SecretDoorVertical
-                            )
-                    }) && !seen.contains(&n)
-                    {
+                    if l.map.get(n).is_some_and(|c| c.terrain.passable()) && !seen.contains(&n) {
                         q.push_back(n)
                     }
                 }
@@ -622,17 +580,11 @@ mod tests {
     fn passage_numbers_cover_connected_corridor_components() {
         for seed in 1..500 {
             let level = generate_level(&mut GameRng::new(seed), 20);
-            for (pos, cell) in level.map.iter().filter(|(_, cell)| {
-                matches!(
-                    cell.terrain,
-                    Terrain::Passage
-                        | Terrain::SecretPassage
-                        | Terrain::Door
-                        | Terrain::SecretDoor
-                        | Terrain::SecretDoorHorizontal
-                        | Terrain::SecretDoorVertical
-                )
-            }) {
+            for (pos, cell) in level
+                .map
+                .iter()
+                .filter(|(_, cell)| matches!(cell.terrain, Terrain::Passage | Terrain::Door))
+            {
                 let passage = cell.passage.expect("every corridor cell is numbered");
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let Some(neighbor) = level.map.get(pos.offset(dx, dy)) else {
@@ -729,61 +681,58 @@ mod tests {
     }
 
     #[test]
-    fn deep_levels_can_contain_searchable_secret_passages() {
-        let mut found = false;
-        for seed in 1..5000 {
-            let level = generate_level(&mut GameRng::new(seed), 30);
-            if level
-                .map
-                .iter()
-                .any(|(_, cell)| cell.terrain == Terrain::SecretPassage)
-            {
-                found = true;
-                break;
-            }
-        }
-        assert!(found);
-    }
-
-    #[test]
-    fn overlapping_corridors_do_not_unhide_a_secret_passage() {
-        let mut map = Map::default();
-        let pos = Pos::new(20, 10);
-        map.get_mut(pos).unwrap().terrain = Terrain::SecretPassage;
-
-        put_passage(&mut map, pos, 1, 1, &mut GameRng::new(1));
-
-        assert_eq!(map.get(pos).unwrap().terrain, Terrain::SecretPassage);
-    }
-
-    #[test]
-    fn secret_doors_preserve_their_wall_orientation() {
-        let mut found_horizontal = false;
-        let mut found_vertical = false;
-        for seed in 1..5000 {
-            let level = generate_level(&mut GameRng::new(seed), 30);
-            for (pos, cell) in level.map.iter() {
-                let Some(room_id) = cell.room else { continue };
-                let room = &level.rooms[room_id as usize];
-                match cell.terrain {
-                    Terrain::SecretDoorHorizontal => {
-                        found_horizontal = true;
-                        assert!(
-                            pos.y == room.top_left.y || pos.y == room.top_left.y + room.height - 1
-                        );
-                        assert_eq!(cell.terrain.glyph(), '-');
-                    }
-                    Terrain::SecretDoorVertical => {
-                        found_vertical = true;
-                        assert!(
-                            pos.x == room.top_left.x || pos.x == room.top_left.x + room.width - 1
-                        );
-                        assert_eq!(cell.terrain.glyph(), '|');
-                    }
-                    _ => {}
+    fn no_level_at_any_depth_hides_a_door_or_a_corridor() {
+        // Rogue 5.4.5 rolled depth-scaled secret doors and passages here.
+        // Mrzavec has none: nothing is ever hidden in a wall, so there is
+        // nothing for the player to search a wall for.
+        for depth in [1, 10, 20, 26, 30] {
+            for seed in 1..800 {
+                let level = generate_level(&mut GameRng::new(seed), depth);
+                for (pos, cell) in level.map.iter() {
+                    assert!(
+                        cell.terrain.passable()
+                            || matches!(
+                                cell.terrain,
+                                Terrain::Void | Terrain::WallHorizontal | Terrain::WallVertical
+                            ),
+                        "seed {seed} depth {depth} at {pos:?}: {:?}",
+                        cell.terrain
+                    );
                 }
             }
         }
-        assert!(found_horizontal && found_vertical);
+    }
+
+    #[test]
+    fn every_room_endpoint_is_an_ordinary_door() {
+        for depth in [1, 20, 30] {
+            for seed in 1..500 {
+                let level = generate_level(&mut GameRng::new(seed), depth);
+                for (_, cell) in level.map.iter() {
+                    if cell.room.is_some() && cell.passage.is_some() {
+                        // A room cell carrying a passage number is a doorway
+                        // (or a corridor/stairs sharing the tile). What matters
+                        // is that it is always enterable — never a wall that
+                        // has to be searched open.
+                        assert!(
+                            cell.terrain.passable(),
+                            "seed {seed} depth {depth}: {:?}",
+                            cell.terrain
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_corridors_stay_ordinary_passages() {
+        let mut map = Map::default();
+        let pos = Pos::new(20, 10);
+        put_passage(&mut map, pos, 1);
+        put_passage(&mut map, pos, 1);
+
+        assert_eq!(map.get(pos).unwrap().terrain, Terrain::Passage);
+        assert!(map.get(pos).unwrap().terrain.passable());
     }
 }

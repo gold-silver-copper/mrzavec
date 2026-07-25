@@ -48,6 +48,17 @@ pub const ACTIONS_LABEL: &str = "⟨n:možnosť:nom:pl:U⟩";
 pub const TRAVEL_ACTION_LABEL: &str = "Idti tamo";
 pub const EXPLORE_TOWARD_ACTION_LABEL: &str = "Izslědovati tamo";
 
+/// Full-word status labels for the landscape sidebar, in row order. The stacked
+/// 80-column status row keeps Rogue's abbreviations (`Stųp`, `Zdr`, `Brȯn`,
+/// `Izk`) because the spelled-out set needs roughly 100 columns; these are the
+/// words used where the sidebar has room. They live here, beside the other
+/// player-visible labels, so the language corpus gate covers them.
+pub const STATUS_SIDEBAR_LABELS: &[&str] =
+    &["Stųpenj", "Zlåto", "Zdråvje", "Sila", "Brȯnja", "Izkušeńje"];
+
+/// Hunger states, shared by the stacked status row and the sidebar.
+pub const HUNGER_LABELS: &[&str] = &["", "Glåd", "Slabosť", "Nemoć"];
+
 /// Introductory pointer guidance rendered before the complete keyboard command
 /// list in the `?` help screen. These are templates, not command entries:
 /// gestures must not masquerade as keyboard commands in `HELP_ENTRIES`.
@@ -74,6 +85,8 @@ pub const POINTER_HELP_LINES: &[&str] = &[
     "S ⟨n:myš:ins⟩ ⟨vim:dotykati⟩ ⟨n:karta:acc⟩ dvukråtno za idti ili izslědovati.",
     "Bez ⟨n:myš:gen⟩ ⟨vim:izbirati⟩ Idti tamo ili Izslědovati tamo.",
     "Ne trěba dotykati dvukråtno.",
+    "S ⟨n:pŕst:ins:pl⟩ ⟨v2:uveličiti⟩ ⟨n:karta:acc⟩.",
+    "⟨v2:dvigati:U⟩ ⟨pp:uveličiti:f:acc⟩ ⟨n:karta:acc⟩ ⟨n:pŕst:ins⟩.",
     "Avtomatično ⟨v2:idti⟩ jedino po ⟨a:znany:karta:loc⟩ ⟨a:bezopasny:karta:loc⟩ ⟨n:karta:loc⟩.",
     "⟨v2:izběgati:U⟩ ⟨a:znany:pasť:acc:pl⟩ ⟨n:pasť:acc:pl⟩.",
     "⟨v2:prěstavati:U⟩ pri ⟨a:novy:komanda:loc⟩ ⟨n:komanda:loc⟩, ⟨n:opasnosť:loc⟩, ⟨n:odkryťje:loc⟩ ili ⟨n:sȯobčeńje:loc⟩.",
@@ -246,7 +259,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     ),
     HelpEntry::action(
         's',
-        "\tiskati pasť/⟨a:tajny:dvėri:acc:pl⟩ ⟨n:dvėri:acc:pl⟩",
+        "\tiskati ⟨n:pasť:acc:pl⟩",
         Explore,
         "iskati",
         20,

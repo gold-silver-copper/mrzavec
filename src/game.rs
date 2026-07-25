@@ -489,7 +489,7 @@ impl Game {
         let appearances = Appearances::new(&mut rng);
         let dungeon = begin_layout(&mut rng);
         let mut g = Self {
-            save_version: 13,
+            save_version: 14,
             dungeon_number: seed as u32,
             rng,
             dungeon,
@@ -1933,18 +1933,6 @@ impl Game {
                 for p in ps {
                     if let Some(c) = self.dungeon.map.get_mut(p) {
                         match c.terrain {
-                            Terrain::SecretDoor
-                            | Terrain::SecretDoorHorizontal
-                            | Terrain::SecretDoorVertical => {
-                                c.terrain = Terrain::Door;
-                                c.seen = true;
-                                c.remembered = '+';
-                            }
-                            Terrain::SecretPassage => {
-                                c.terrain = Terrain::Passage;
-                                c.seen = true;
-                                c.remembered = '#';
-                            }
                             Terrain::Door | Terrain::Passage | Terrain::Stairs => {
                                 c.seen = true;
                                 c.remembered = c.terrain.glyph();
@@ -4213,24 +4201,7 @@ impl Game {
                 let Some(cell) = self.dungeon.map.get(p).copied() else {
                     continue;
                 };
-                if matches!(
-                    cell.terrain,
-                    Terrain::SecretDoor
-                        | Terrain::SecretDoorHorizontal
-                        | Terrain::SecretDoorVertical
-                ) {
-                    if self.rng.rnd((5 + penalty) as u32) == 0 {
-                        let c = self.dungeon.map.get_mut(p).unwrap();
-                        c.terrain = Terrain::Door;
-                        self.message("⟨a:tajny:dvėri:nom:pl⟩ ⟨n:dvėri:nom:pl⟩");
-                    }
-                } else if cell.terrain == Terrain::SecretPassage {
-                    if self.rng.rnd((3 + penalty) as u32) == 0 {
-                        let c = self.dungeon.map.get_mut(p).unwrap();
-                        c.terrain = Terrain::Passage;
-                        self.message("tajny prohod");
-                    }
-                } else if cell.trap.is_some()
+                if cell.trap.is_some()
                     && !cell.trap_revealed
                     && self.rng.rnd((2 + penalty) as u32) == 0
                     && let Some(c) = self.dungeon.map.get_mut(p)
@@ -4314,7 +4285,7 @@ impl Game {
             dig_room(&mut self.dungeon, room, self.depth, &mut self.rng);
             self.populate_room(room);
         }
-        dig_passages(&mut self.dungeon, self.depth, &mut self.rng);
+        dig_passages(&mut self.dungeon, &mut self.rng);
         self.no_food = self.no_food.saturating_add(1);
         self.populate_things();
         let occupied: Vec<Pos> = self
@@ -5571,20 +5542,8 @@ impl Game {
             .collect();
         for p in positions {
             if let Some(c) = self.dungeon.map.get_mut(p) {
-                if c.wizard_revealed
-                    && matches!(
-                        c.terrain,
-                        Terrain::SecretDoor
-                            | Terrain::SecretDoorHorizontal
-                            | Terrain::SecretDoorVertical
-                    )
-                {
-                    c.wizard_revealed = false;
-                }
                 c.seen = true;
-                c.remembered = if c.wizard_revealed && c.terrain == Terrain::SecretPassage {
-                    c.remembered
-                } else if c.trap_revealed {
+                c.remembered = if c.trap_revealed {
                     '^'
                 } else {
                     c.terrain.glyph()
@@ -5820,23 +5779,13 @@ impl Game {
                 for pos in positions {
                     let cell = self.dungeon.map.get_mut(pos).unwrap();
                     let glyph = match cell.terrain {
-                        Terrain::Passage | Terrain::SecretPassage => Some('#'),
-                        Terrain::Door
-                        | Terrain::SecretDoor
-                        | Terrain::SecretDoorHorizontal
-                        | Terrain::SecretDoorVertical => Some('+'),
+                        Terrain::Passage => Some('#'),
+                        Terrain::Door => Some('+'),
                         _ => None,
                     };
                     if let Some(glyph) = glyph {
                         cell.seen = true;
                         cell.remembered = glyph;
-                        cell.wizard_revealed = matches!(
-                            cell.terrain,
-                            Terrain::SecretPassage
-                                | Terrain::SecretDoor
-                                | Terrain::SecretDoorHorizontal
-                                | Terrain::SecretDoorVertical
-                        );
                     }
                 }
             }
@@ -6282,7 +6231,7 @@ mod tests {
 
         let mut changed = base.clone();
         let target_cell = changed.dungeon.map.get_mut(target).unwrap();
-        target_cell.terrain = Terrain::SecretDoor;
+        target_cell.terrain = Terrain::WallVertical;
         target_cell.trap = Some(Trap::Teleport);
         target_cell.trap_revealed = false;
         let item_id = changed.id();
@@ -6742,7 +6691,24 @@ mod tests {
     fn movement_consumes_a_turn() {
         let mut g = Game::new(1);
         let t = g.turn;
-        g.execute(Command::Move(Direction::Left));
+        // Pick a direction that is actually open from the start position; the
+        // seeded layout is free to change and this test is about turn cost.
+        let direction = [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ]
+        .into_iter()
+        .find(|direction| {
+            let (dx, dy) = direction.delta();
+            g.dungeon
+                .map
+                .get(g.player.pos.offset(dx, dy))
+                .is_some_and(|cell| cell.terrain.passable())
+        })
+        .expect("the player starts somewhere they can move from");
+        g.execute(Command::Move(direction));
         assert_eq!(g.turn, t + 1)
     }
 
@@ -8115,26 +8081,24 @@ mod tests {
     }
 
     #[test]
-    fn wizard_add_passages_reveals_without_opening_secret_terrain() {
+    fn wizard_add_passages_marks_doors_and_corridors_as_seen() {
         let mut g = Game::new(19190);
         g.set_wizard(true);
-        let secret_door = Pos::new(1, 1);
-        let secret_passage = Pos::new(78, 21);
-        g.dungeon.map.get_mut(secret_door).unwrap().terrain = Terrain::SecretDoorHorizontal;
-        g.dungeon.map.get_mut(secret_passage).unwrap().terrain = Terrain::SecretPassage;
+        let door = Pos::new(1, 1);
+        let passage = Pos::new(78, 21);
+        g.dungeon.map.get_mut(door).unwrap().terrain = Terrain::Door;
+        g.dungeon.map.get_mut(passage).unwrap().terrain = Terrain::Passage;
 
         g.execute(Command::Wizard(WizardCommand::AddPassages));
 
-        let door = g.dungeon.map.get(secret_door).unwrap();
-        assert_eq!(door.terrain, Terrain::SecretDoorHorizontal);
-        assert!(!door.terrain.passable());
-        assert!(door.seen && door.wizard_revealed);
-        assert_eq!(g.glyph_at(secret_door), '+');
-        let passage = g.dungeon.map.get(secret_passage).unwrap();
-        assert_eq!(passage.terrain, Terrain::SecretPassage);
-        assert!(!passage.terrain.passable());
-        assert!(passage.seen && passage.wizard_revealed);
-        assert_eq!(g.glyph_at(secret_passage), '#');
+        let door = g.dungeon.map.get(door).unwrap();
+        assert!(door.terrain.passable());
+        assert!(door.seen);
+        assert_eq!(door.remembered, '+');
+        let passage = g.dungeon.map.get(passage).unwrap();
+        assert!(passage.terrain.passable());
+        assert!(passage.seen);
+        assert_eq!(passage.remembered, '#');
     }
     #[test]
     fn wizard_can_create_and_charge_sticks() {
@@ -10102,17 +10066,47 @@ mod tests {
     }
 
     #[test]
-    fn searching_can_reveal_a_hidden_passage() {
+    fn searching_can_reveal_an_adjacent_hidden_trap() {
         let mut g = Game::new(204);
         let pos = g.player.pos.offset(1, 0);
-        g.dungeon.map.get_mut(pos).unwrap().terrain = Terrain::SecretPassage;
+        {
+            let cell = g.dungeon.map.get_mut(pos).unwrap();
+            cell.terrain = Terrain::Floor;
+            cell.trap = Some(Trap::Teleport);
+            cell.trap_revealed = false;
+        }
         for _ in 0..100 {
             g.search();
-            if g.dungeon.map.get(pos).unwrap().terrain == Terrain::Passage {
+            if g.dungeon.map.get(pos).unwrap().trap_revealed {
                 break;
             }
         }
-        assert_eq!(g.dungeon.map.get(pos).unwrap().terrain, Terrain::Passage);
+        assert!(g.dungeon.map.get(pos).unwrap().trap_revealed);
+    }
+
+    #[test]
+    fn searching_never_opens_a_wall_because_nothing_is_hidden_in_one() {
+        let mut g = Game::new(204);
+        let walls: Vec<Pos> = (-1..=1)
+            .flat_map(|dy| (-1..=1).map(move |dx| (dx, dy)))
+            .filter(|&(dx, dy)| dx != 0 || dy != 0)
+            .map(|(dx, dy)| g.player.pos.offset(dx, dy))
+            .collect();
+        for &pos in &walls {
+            let cell = g.dungeon.map.get_mut(pos).unwrap();
+            cell.terrain = Terrain::WallVertical;
+            cell.trap = None;
+        }
+        for _ in 0..200 {
+            g.search();
+        }
+        for pos in walls {
+            assert_eq!(
+                g.dungeon.map.get(pos).unwrap().terrain,
+                Terrain::WallVertical,
+                "searching must never turn a wall into a door"
+            );
+        }
     }
 
     #[test]
@@ -10735,12 +10729,14 @@ mod tests {
         for dy in -1..=1 {
             for dx in -1..=1 {
                 if dx != 0 || dy != 0 {
-                    actual
+                    let cell = actual
                         .dungeon
                         .map
                         .get_mut(actual.player.pos.offset(dx, dy))
-                        .unwrap()
-                        .terrain = Terrain::SecretDoor;
+                        .unwrap();
+                    cell.terrain = Terrain::Floor;
+                    cell.trap = Some(Trap::Teleport);
+                    cell.trap_revealed = false;
                 }
             }
         }
