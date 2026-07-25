@@ -58,7 +58,10 @@ knowledge-safe actions at that exact position. Relevant actions are ranked
 first, and `Komandy…` opens the complete categorized command catalog. Sheets
 use one or two columns according to the rendered terminal width, stay within
 half the viewport height, and page when necessary. Tap outside a sheet or use
-Escape to close or move back through its hierarchy.
+Escape to close or move back through its hierarchy. On desktop, double-click a
+known reachable tile to walk there, or double-click unexplored space to explore
+toward that coordinate. Touch users use the untimed `Idti tamo` and
+`Izslědovati tamo` sheet actions instead of a double-tap.
 
 Ordinary gameplay events are combined into a sentence stream and wrapped over
 the three rows at the top. When the stream overflows, the newest three rows stay
@@ -105,7 +108,22 @@ continuously after a 300 ms delay, repeating every 100 ms; holding `.` rests at
 the same cadence. Uppercase directions run and the corresponding control keys
 run until something interesting is encountered.
 `m` moves without picking up, `f` fights until danger, `F` fights to the death,
-`.` rests, `,` picks up, `s` searches, and `^` identifies an adjacent trap.
+`.` rests, `,` picks up, `s` searches, `x` auto-explores, `o` opens Options,
+and `^` identifies an adjacent trap.
+
+Auto-explore walks only through player-known safe terrain, avoids revealed
+traps, and never searches, fights, or uses stairs automatically. Directed
+exploration repeatedly replans toward the clicked coordinate; if it becomes
+known and safely reachable, travel finishes there, otherwise it stops on the
+closest reachable known-safe tile. Exploration stops for input, visible
+monsters or newly discovered objects, stairs, or traps, messages, damage,
+blocking or displacement, unsafe player conditions, level changes, and game
+end. Unseen terrain, hidden traps, invisible monsters, and secret passages do
+not influence route selection.
+Exact travel and both exploration modes share one automatic-movement cadence.
+Only active automation requests the roughly 60 Hz reactive wakeup; after it
+stops, the game returns to its normal 100 ms reactive wait without continuous
+updates.
 
 Item commands are `q` quaff, `r` read, `e` eat, `w` wield, `W` wear armor,
 `T` remove armor, `P`/`R` put on/remove a ring, `d` drop, `t` throw, `z` zap,

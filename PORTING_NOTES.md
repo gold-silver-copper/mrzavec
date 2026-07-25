@@ -47,7 +47,10 @@ exact-tile sheet and a single sparse cell outline. The sheet only consults a
 core-owned knowledge-safe view: travel and move-without-pickup require remembered
 passable terrain, fight requires an adjacent visible monster, and trap
 identification never checks whether a hidden trap exists. The displayed glyph
-is captured when the sheet opens for identification.
+is captured when the sheet opens for identification. A completed same-cell
+desktop mouse double-click travels to a known reachable tile or begins directed
+exploration toward an unseen coordinate. Touch uses the corresponding untimed
+sheet actions and never relies on double-tap recognition.
 
 Real Bevy buttons remain at least 44 logical pixels high. Sheets use one or two
 columns, never exceed half the viewport, and page their content while leaving
@@ -64,8 +67,23 @@ same paginated action-sheet surface. Core-owned travel recomputes an
 eight-direction BFS over already-seen passable cells and executes one ordinary
 move per step after the user selects the explicit travel action. It cancels on
 new input, damage, traps, blocking UI, displaced/blocked movement, or a newly
-visible monster. Original keyboard commands, including both automatic-run
-families, are unchanged.
+visible monster. The same ephemeral automation state also owns `x`
+auto-exploration and directed exploration. Exploration uses a stricter graph:
+only player-known passable cells, no diagonal corner cuts, and no revealed
+traps. Ordinary mode chooses the nearest reachable frontier. Directed mode
+first minimizes Chebyshev distance to the original coordinate, replans as map
+memory grows, switches to exact safe travel if the coordinate becomes
+reachable, and otherwise finishes at the closest reachable known-safe tile.
+Exhausted-frontier tracking guarantees termination when a frontier reveals
+nothing. Planning never reads unseen terrain, hidden traps, invisible monsters,
+items, or secrets. Each step remains one ordinary movement turn, while input,
+new visible interests, messages, damage, unsafe conditions, blocking,
+displacement, depth changes, and game end stop the run. Original keyboard
+commands, including both automatic-run families and `o` Options, are unchanged.
+Exact travel and both exploration modes use the same roughly 60 Hz automation
+cadence. That faster reactive wakeup is requested only while automation is
+active; idle play returns to the normal 100 ms reactive wait without continuous
+updates.
 
 The three historical inventory display strategies are explicit presentation
 states. Clear-screen is the default on the Bevy display (which always supports

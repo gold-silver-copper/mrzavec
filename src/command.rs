@@ -45,6 +45,7 @@ pub enum Command {
     Move(Direction),
     Run(Direction),
     RunUntilInteresting(Direction),
+    AutoExplore,
     Rest,
     Search,
     Pickup,
@@ -135,6 +136,7 @@ pub fn parse(ch: char) -> Command {
         '\u{15}' => Command::RunUntilInteresting(UpRight),
         '\u{2}' => Command::RunUntilInteresting(DownLeft),
         '\u{e}' => Command::RunUntilInteresting(DownRight),
+        'x' => Command::AutoExplore,
         '.' => Command::Rest,
         's' => Command::Search,
         ',' => Command::Pickup,
@@ -228,6 +230,8 @@ mod tests {
         assert_eq!(parse(' '), Command::LegalSpace);
         assert_eq!(parse('!'), Command::Shell);
         assert_eq!(parse('\u{1a}'), Command::Suspend);
+        assert_eq!(parse('x'), Command::AutoExplore);
+        assert_eq!(parse('o'), Command::Options);
     }
     #[test]
     fn wizard_control_keys_match_master_build() {

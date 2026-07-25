@@ -46,6 +46,7 @@ pub enum ActionImportance {
 pub const COMMANDS_LABEL: &str = "⟨n:komanda:nom:pl:U⟩…";
 pub const ACTIONS_LABEL: &str = "⟨n:možnosť:nom:pl:U⟩";
 pub const TRAVEL_ACTION_LABEL: &str = "Idti tamo";
+pub const EXPLORE_TOWARD_ACTION_LABEL: &str = "Izslědovati tamo";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HelpEntry {
@@ -168,6 +169,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         true,
         Explore,
     ),
+    HelpEntry::action('x', "\tizslědovati", Explore, "izslědovati", 85, Contextual),
     HelpEntry::action(
         'f',
         "<dir>\tboriti sę do ⟨n:smŕť:gen⟩ ili skoro do ⟨n:smŕť:gen⟩",
