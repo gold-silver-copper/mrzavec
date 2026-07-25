@@ -42,7 +42,9 @@ modal views retain their Space-driven `--More--` behavior.
 Pointer input is a deliberate extension beyond Rogue 5.4.5. Bevy mouse and
 touch events share the terminal's calculated origin and scale on native and
 WASM; there is no DOM input layer and no persistent gameplay dock. Tapping `@`
-or the status row opens player actions. Tapping another dungeon cell opens an
+or the status row opens player actions, as does tapping anywhere in the
+landscape sidebar — the sidebar never resolves to a dungeon position, and the
+gutter between the panes resolves to nothing at all. Tapping another dungeon cell opens an
 exact-tile sheet and a single sparse cell outline. The sheet only consults a
 core-owned knowledge-safe view: travel and move-without-pickup require remembered
 passable terrain, fight requires an adjacent visible monster, and trap
@@ -136,9 +138,41 @@ uses a browser-safe `player` name and the logical save/score slots `default` and
 seeded game. The host page supplies a responsive `#mrzavec` canvas whose
 explicit parent size is independent of the canvas child. Bevy fits its window
 to that parent after CSS safe-area insets have removed unusable browser space.
-The fixed 80×26 terminal scales uniformly into the complete remaining area.
-Temporary action sheets are sized from its rendered width and overlay it.
-Native uses the same layout in a resizable window.
+The terminal scales uniformly into the complete remaining area. Temporary action
+sheets are sized from the map pane's rendered width and overlay it. Native uses
+the same layout in a resizable window.
+
+Two arrangements share that transform, chosen from canvas dimensions alone.
+Stacked is the historic 80×26 with Rogue's 3/22/1 partition. Landscape places
+the 80×22 map at the left and a 20/24/32-column text sidebar at the right across
+a one-column gutter; the widest sidebar whose map scale stays within 8% of the
+stacked scale wins, with a hysteresis band so a dragged window edge cannot
+oscillate. The map is its own grid layered over the chrome grid, so zoom scales
+it without touching text; in stacked mode the chrome's map rows are blanked
+because the opaque map grid covers them, which keeps the per-turn glyph count
+the same as a single grid. Any full-screen or overlay modal replaces the map, so
+it renders in stacked geometry regardless of arrangement and every modal line
+capacity and pagination rule is unchanged. The landscape sidebar renders the
+status one field per line with spelled-out labels; both label sets read the same
+`(label, value)` parts, so the stacked 80-column row stays byte-identical.
+
+The sidebar's message area shows already-displayed text. Entries are appended at
+exactly one point — where a displayed message is replaced by new input — so
+collection, ordering, and `--More--` pacing are untouched and gated text cannot
+appear early. The log is view state: it is never read back into the stream and
+never persisted.
+
+Touch pinch and pan are view state on the map pane. Zoom multiplies the fit
+scale for map glyphs only and is clamped between fit and the smaller of 4× or a
+44-pixel cell; pan is clamped to the map's own edges, centring an axis whose
+content is smaller than the pane. Both live inside the single render-and-hit-test
+transform, so a zoomed tap cannot land on a different cell than it appears to.
+At fit zoom no touch is claimed, leaving unzoomed play byte-identical; past fit a
+drag beyond ten logical pixels becomes a pan and suppresses the tap, and taps are
+resolved on release instead of on press. Automatic movement recentres when the
+player comes within three cells of a pane edge. A live gesture requests the same
+high-frequency wakeup automation uses and returns to the reactive idle wait when
+the fingers lift.
 Explicit `S` remains the authoritative save-and-stop path. No unload or
 visibility checkpoint is created because browser lifecycle delivery is not
 reliable and a reusable background checkpoint would enable save scumming.

@@ -486,3 +486,32 @@ hidden information as route input. The safety summary favors readable player
 triggers (new command, danger, discovery, message, damage, level, a pending
 choice, or blocked progress) over renderer cadence and other implementation
 details.
+
+## Landscape status sidebar (2026-07-25)
+
+The landscape arrangement gives the status block a column of its own, so its
+labels are spelled out where Rogue's 80-column row abbreviates them:
+`Stųp`→**Stųpenj**, `Zdr`→**Zdråvje**, `Brȯn`→**Brȯnja**, `Izk`→**Izkušeńje**.
+`Zlåto` and `Sila` were already whole words, as are the hunger states `Glåd`,
+`Slabosť`, and `Nemoć`.
+
+Two new registry lemmas, both verification-grade official and both the
+systematic `-je`/`-ńje` neuter: **zdråvje** (health; verified-official, 8
+languages — note the `å`, not *zdravje*) and **izkušeńje** (experience;
+verified-official-only, 11 languages — the dictionary headword, not *iskustvo*).
+`sila` and `brȯnja` were already `Lex` entries for item names. The labels live in
+`help::STATUS_SIDEBAR_LABELS` beside the other player-visible labels so the
+corpus gate covers them, and `help::HUNGER_LABELS` is now the single source for
+the hunger states the status row prints.
+
+**The stacked row keeps its abbreviations, permanently.** Spelled out with
+worst-case values the row needs roughly 100 columns against the 80 available, so
+the two label sets are not a temporary split — a single set would mean dropping
+fields, adding a second status row (which would change `DISPLAY_HEIGHT` and the
+parity-anchored 3/22/1 partition), or truncating values. The *values* have one
+implementation shared by both arrangements, guarded by a byte-equality test
+against the historic format string, so the two can never disagree about a number.
+
+No new vocabulary was needed for the pinch and pan controls: they are gestures,
+not commands, and the `?` help and webpage describe them with the existing
+pointer wording.

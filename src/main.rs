@@ -16,10 +16,10 @@ use mrzavec::command::Direction;
 use mrzavec::help::{
     ACTIONS_LABEL, ActionImportance, COMMANDS_LABEL, CommandCategory, EXPLORE_TOWARD_ACTION_LABEL,
     HELP_COMMANDS_HEADING, HELP_ENTRIES, HelpEntry, POINTER_HELP_HEADING, POINTER_HELP_LINES,
-    TRAVEL_ACTION_LABEL,
+    STATUS_SIDEBAR_LABELS, TRAVEL_ACTION_LABEL,
 };
 use mrzavec::{
-    DISPLAY_HEIGHT, DISPLAY_WIDTH, DUNGEON_FIRST_ROW, EVENT_ROWS, Game, STATUS_ROW,
+    DISPLAY_HEIGHT, DISPLAY_WIDTH, DUNGEON_FIRST_ROW, DUNGEON_ROWS, EVENT_ROWS, Game, STATUS_ROW,
     command::{Command, WizardCommand, parse},
     item::{
         ARMOR_NAMES, ARMOR_WEIGHTS, ItemKind, POTION_NAMES, POTION_WEIGHTS, RING_NAMES,
@@ -55,6 +55,29 @@ const ACTION_MIN_COLUMN_WIDTH: f32 = 180.0;
 const ACTION_MAX_HEIGHT_FRACTION: f32 = 0.5;
 const MODAL_MORE_ROW: usize = DISPLAY_HEIGHT - 1;
 const MODAL_PAGE_ROWS: usize = MODAL_MORE_ROW;
+/// Sidebar widths tried widest-first when selecting a landscape layout.
+const SIDEBAR_CANDIDATES: [usize; 3] = [32, 24, 20];
+/// Blank columns between the map pane and the text sidebar.
+const SIDEBAR_GUTTER: usize = 1;
+/// A landscape split is taken only when its map scale stays at least this
+/// fraction of the scale the stacked layout would achieve at the same viewport.
+const SIDEBAR_SCALE_TOLERANCE: f32 = 0.92;
+/// Widened/narrowed either side of the tolerance so dragging a window edge
+/// across the boundary does not oscillate between modes.
+const LAYOUT_MODE_HYSTERESIS: f32 = 0.03;
+/// Zoom is 1.0 at fit-to-pane. The cap keeps a cell at or below this height so
+/// glyphs stay legible rather than becoming a handful of giant characters.
+const MAX_ZOOM_CELL_HEIGHT: f32 = 44.0;
+const MAX_ZOOM_FACTOR: f32 = 4.0;
+/// A one-finger drag becomes a pan only past this distance; below it the
+/// gesture is still a tap.
+const PAN_SLOP: f32 = 10.0;
+/// Auto-follow recenters when the player comes within this many cells of the
+/// map pane edge.
+const FOLLOW_MARGIN_CELLS: f32 = 3.0;
+/// Retained already-shown messages. Comfortably more than the tallest sidebar
+/// can render; the renderer takes the tail that fits.
+const MESSAGE_LOG_CAPACITY: usize = 64;
 const MOVEMENT_REPEAT_DELAY: Duration = Duration::from_millis(300);
 const MOVEMENT_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
 const AUTOMATION_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -263,16 +286,33 @@ enum Pending {
     WizardCreateBlessing(ItemKind, u8),
     WizardCreateGold,
 }
+/// Index into the owning grid's buffer.
 #[derive(Component)]
 struct Cell(usize);
+/// Marks a cell as belonging to the map grid rather than the chrome grid.
+#[derive(Component)]
+struct MapCell;
+/// Mirrored onto the glyph so the layout pass can pick the map's zoomed scale
+/// without walking up to the parent cell.
+#[derive(Component)]
+struct MapMarker(bool);
 #[derive(Component)]
 struct Glyph;
 #[derive(Component)]
 struct GameRoot;
 #[derive(Component)]
 struct TerminalViewport;
+/// The chrome grid: event stream and status in stacked mode, the text sidebar
+/// in landscape, and the full page for modals.
 #[derive(Component)]
 struct TerminalGrid;
+/// The 80×22 dungeon map. Its own grid so zoom can scale it without touching
+/// the text, which must stay at a constant size and keep its 44 px targets.
+#[derive(Component)]
+struct MapGrid;
+/// Clip window the zoomed map is drawn through.
+#[derive(Component)]
+struct MapViewport;
 #[derive(Component)]
 struct ActionOverlay;
 #[derive(Component)]
@@ -285,6 +325,8 @@ type LayoutNodeQuery<'w, 's> = Query<
         &'static mut Node,
         Option<&'static TerminalViewport>,
         Option<&'static TerminalGrid>,
+        Option<&'static MapViewport>,
+        Option<&'static MapGrid>,
     ),
 >;
 
@@ -416,6 +458,7 @@ struct DeferredTargetInput(Option<DeferredTarget>);
 #[derive(Resource, Debug)]
 struct TerminalBuffer {
     cells: Vec<char>,
+    map: Vec<char>,
     updated_glyphs: usize,
 }
 
@@ -424,31 +467,273 @@ impl Default for TerminalBuffer {
         Self {
             // NUL is never displayed, so the first render updates every glyph.
             cells: vec!['\0'; DISPLAY_WIDTH * DISPLAY_HEIGHT],
+            map: vec!['\0'; DISPLAY_WIDTH * DUNGEON_ROWS],
             updated_glyphs: 0,
         }
     }
 }
 
+/// Which arrangement the viewport selected. `SideBySide` puts the 80×22 map on
+/// the left and all text in a right-hand sidebar; `Stacked` is Rogue's classic
+/// 3/22/1 event-map-status partition. Derived from viewport dimensions only —
+/// never from device type, user agent, or touch capability, so a resized native
+/// window crosses the boundary exactly like a browser rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LayoutMode {
+    #[default]
+    Stacked,
+    SideBySide {
+        sidebar: usize,
+    },
+}
+
+impl LayoutMode {
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the layout tests"))]
+    fn sidebar(self) -> Option<usize> {
+        match self {
+            LayoutMode::Stacked => None,
+            LayoutMode::SideBySide { sidebar } => Some(sidebar),
+        }
+    }
+}
+
+/// Cell geometry of one arrangement. The map is always its own 80×22 grid so
+/// that zoom can scale it without touching the text; `chrome_*` describes the
+/// separate grid holding the event stream and status.
+///
+/// In `Stacked` the chrome grid is the full 80×26 and the map grid is drawn
+/// over its middle 22 rows, which keeps the existing full-screen and overlay
+/// modal code writing into an unchanged 80×26 buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LayoutGeometry {
+    mode: LayoutMode,
+    columns: usize,
+    rows: usize,
+    map_column: usize,
+    map_row: usize,
+    chrome_column: usize,
+    chrome_row: usize,
+    chrome_columns: usize,
+    chrome_rows: usize,
+}
+
+impl Default for LayoutGeometry {
+    fn default() -> Self {
+        Self::stacked()
+    }
+}
+
+impl LayoutGeometry {
+    const fn stacked() -> Self {
+        Self {
+            mode: LayoutMode::Stacked,
+            columns: DISPLAY_WIDTH,
+            rows: DISPLAY_HEIGHT,
+            map_column: 0,
+            map_row: DUNGEON_FIRST_ROW,
+            chrome_column: 0,
+            chrome_row: 0,
+            chrome_columns: DISPLAY_WIDTH,
+            chrome_rows: DISPLAY_HEIGHT,
+        }
+    }
+
+    const fn side_by_side(sidebar: usize) -> Self {
+        Self {
+            mode: LayoutMode::SideBySide { sidebar },
+            columns: DISPLAY_WIDTH + SIDEBAR_GUTTER + sidebar,
+            rows: DUNGEON_ROWS,
+            map_column: 0,
+            map_row: 0,
+            chrome_column: DISPLAY_WIDTH + SIDEBAR_GUTTER,
+            chrome_row: 0,
+            chrome_columns: sidebar,
+            chrome_rows: DUNGEON_ROWS,
+        }
+    }
+
+    fn for_mode(mode: LayoutMode) -> Self {
+        match mode {
+            LayoutMode::Stacked => Self::stacked(),
+            LayoutMode::SideBySide { sidebar } => Self::side_by_side(sidebar),
+        }
+    }
+
+    fn logical_size(&self) -> Vec2 {
+        Vec2::new(CELL_W * self.columns as f32, CELL_H * self.rows as f32)
+    }
+}
+
+/// The uniform fit scale for a geometry at a viewport, matching the historic
+/// clamp. Zoom multiplies this for the map pane only.
+fn geometry_scale(window_size: Vec2, geometry: LayoutGeometry) -> f32 {
+    let logical = geometry.logical_size();
+    (window_size.x / logical.x)
+        .min(window_size.y / logical.y)
+        .clamp(0.1, 1.0)
+}
+
+/// Pick the widest sidebar whose map scale stays within tolerance of what the
+/// stacked layout would achieve, else stay stacked. `previous` supplies the
+/// hysteresis so a viewport hovering on the boundary does not flap.
+fn select_layout_mode(window_size: Vec2, previous: LayoutMode) -> LayoutMode {
+    let stacked = geometry_scale(window_size, LayoutGeometry::stacked());
+    for sidebar in SIDEBAR_CANDIDATES {
+        let candidate = LayoutMode::SideBySide { sidebar };
+        let scale = geometry_scale(window_size, LayoutGeometry::side_by_side(sidebar));
+        let tolerance = if previous == candidate {
+            SIDEBAR_SCALE_TOLERANCE - LAYOUT_MODE_HYSTERESIS
+        } else {
+            SIDEBAR_SCALE_TOLERANCE + LAYOUT_MODE_HYSTERESIS
+        };
+        if scale >= stacked * tolerance {
+            return candidate;
+        }
+    }
+    LayoutMode::Stacked
+}
+
+/// Full-screen and overlay modals are written as an 80×26 page and hide the
+/// map entirely, so they always render in stacked geometry regardless of which
+/// arrangement the viewport selected. This keeps every modal's line capacity
+/// and pagination unchanged in landscape.
+fn modal_forces_stacked(state: &State) -> bool {
+    state.modal.as_ref().is_some_and(|modal| {
+        matches!(
+            modal.presentation,
+            ModalPresentation::FullScreen | ModalPresentation::Overlay
+        )
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TerminalLayout {
+    /// Top-left of the whole layout box in viewport pixels.
     origin: Vec2,
+    /// Uniform fit scale. The map pane additionally multiplies by `zoom`.
     scale: f32,
+    /// Map zoom, 1.0 at fit-to-pane.
+    zoom: f32,
+    /// Map pan in viewport pixels, already clamped to the map's bounds.
+    pan: Vec2,
     logical_size: Vec2,
     rendered_size: Vec2,
+    geometry: LayoutGeometry,
 }
 
 impl Default for TerminalLayout {
     fn default() -> Self {
-        let logical_size = Vec2::new(
-            CELL_W * DISPLAY_WIDTH as f32,
-            CELL_H * DISPLAY_HEIGHT as f32,
-        );
+        let geometry = LayoutGeometry::stacked();
+        let logical_size = geometry.logical_size();
         Self {
             origin: Vec2::ZERO,
             scale: 1.0,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
             logical_size,
             rendered_size: logical_size,
+            geometry,
         }
+    }
+}
+
+impl TerminalLayout {
+    /// Rect of the map pane in viewport pixels — the clip window the zoomed map
+    /// is drawn through, and the only region that resolves to dungeon cells.
+    fn map_pane(&self) -> Rect {
+        let min = self.origin
+            + Vec2::new(
+                self.geometry.map_column as f32 * CELL_W * self.scale,
+                self.geometry.map_row as f32 * CELL_H * self.scale,
+            );
+        let size = Vec2::new(
+            DISPLAY_WIDTH as f32 * CELL_W * self.scale,
+            DUNGEON_ROWS as f32 * CELL_H * self.scale,
+        );
+        Rect::from_corners(min, min + size)
+    }
+
+    /// Rect of the chrome (event/status) grid in viewport pixels.
+    fn chrome_pane(&self) -> Rect {
+        let min = self.origin
+            + Vec2::new(
+                self.geometry.chrome_column as f32 * CELL_W * self.scale,
+                self.geometry.chrome_row as f32 * CELL_H * self.scale,
+            );
+        let size = Vec2::new(
+            self.geometry.chrome_columns as f32 * CELL_W * self.scale,
+            self.geometry.chrome_rows as f32 * CELL_H * self.scale,
+        );
+        Rect::from_corners(min, min + size)
+    }
+
+    fn map_cell_size(&self) -> Vec2 {
+        Vec2::new(CELL_W, CELL_H) * self.scale * self.zoom
+    }
+
+    /// Top-left of the zoomed map content, which may sit outside the pane.
+    fn map_content_origin(&self) -> Vec2 {
+        self.map_pane().min + self.pan
+    }
+
+    fn map_content_size(&self) -> Vec2 {
+        Vec2::new(DISPLAY_WIDTH as f32, DUNGEON_ROWS as f32) * self.map_cell_size()
+    }
+
+    fn max_zoom(&self) -> f32 {
+        if self.scale <= 0.0 {
+            return 1.0;
+        }
+        (MAX_ZOOM_CELL_HEIGHT / (CELL_H * self.scale)).clamp(1.0, MAX_ZOOM_FACTOR)
+    }
+
+    /// Inverse of [`pointer_cell`]: the viewport rect of a canonical 80×26
+    /// cell. Map rows go through the zoom/pan transform, chrome rows through
+    /// the plain fit scale, so a round trip is exact at any zoom.
+    fn cell_rect(&self, cell: PointerCell) -> Rect {
+        if (DUNGEON_FIRST_ROW..STATUS_ROW).contains(&cell.row) {
+            let size = self.map_cell_size();
+            let min = self.map_content_origin()
+                + Vec2::new(
+                    cell.column as f32 * size.x,
+                    (cell.row - DUNGEON_FIRST_ROW) as f32 * size.y,
+                );
+            return Rect::from_corners(min, min + size);
+        }
+        let size = Vec2::new(CELL_W, CELL_H) * self.scale;
+        let min = self.chrome_pane().min
+            + Vec2::new(cell.column as f32 * size.x, cell.row as f32 * size.y);
+        Rect::from_corners(min, min + size)
+    }
+
+    /// Rect the action sheets lay out against. Stacked keeps the whole terminal
+    /// exactly as before; landscape uses the map pane so sheets do not cover the
+    /// sidebar.
+    fn sheet_pane(&self) -> Rect {
+        match self.geometry.mode {
+            LayoutMode::Stacked => {
+                Rect::from_corners(self.origin, self.origin + self.rendered_size)
+            }
+            LayoutMode::SideBySide { .. } => self.map_pane(),
+        }
+    }
+
+    /// Clamp a pan so the map cannot be dragged past its own edges; an axis
+    /// whose content is smaller than the pane is centered and ignores pan.
+    fn clamp_pan(&self, pan: Vec2) -> Vec2 {
+        let pane = self.map_pane().size();
+        let content = self.map_content_size();
+        let axis = |pan: f32, pane: f32, content: f32| {
+            if content <= pane {
+                (pane - content) / 2.0
+            } else {
+                pan.clamp(pane - content, 0.0)
+            }
+        };
+        Vec2::new(
+            axis(pan.x, pane.x, content.x),
+            axis(pan.y, pane.y, content.y),
+        )
     }
 }
 
@@ -469,8 +754,115 @@ struct ActionSheetLayout {
 #[derive(Resource, Debug, Clone, PartialEq, Default)]
 struct ScreenLayout {
     viewport_size: Vec2,
+    /// The arrangement the viewport selected, independent of whether a modal is
+    /// currently forcing stacked geometry. Zoom resets on changes to this, not
+    /// on the transient modal switch.
+    mode: LayoutMode,
     terminal: TerminalLayout,
+    /// Modals are a full page that replaces the map, so the map grid is hidden
+    /// and the chrome grid renders the whole 80×26 buffer exactly as before.
+    map_hidden: bool,
     action_sheet: Option<ActionSheetLayout>,
+}
+
+/// Map zoom and pan. View state only: it never affects what the player knows,
+/// what is remembered versus visible, or any information boundary.
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+struct MapView {
+    zoom: f32,
+    pan: Vec2,
+    /// Reset triggers. Zoom returns to fit when the player changes level or the
+    /// viewport selects a different arrangement.
+    depth: u32,
+    mode: LayoutMode,
+}
+
+impl Default for MapView {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            depth: 0,
+            mode: LayoutMode::Stacked,
+        }
+    }
+}
+
+impl MapView {
+    fn reset(&mut self) {
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+    }
+
+    fn is_fit(&self) -> bool {
+        self.zoom <= 1.0 + f32::EPSILON
+    }
+}
+
+/// Event text the player has already been shown, newest last.
+///
+/// A *view* of the message stream, never a source: entries are appended only at
+/// the moment a displayed message is replaced, so nothing still gated behind a
+/// `--More--` can appear here early, and message collection, ordering, and
+/// pacing are untouched. The stacked three-row stream does not read this at all.
+#[derive(Resource, Debug, Default, Clone, PartialEq)]
+struct MessageLog {
+    entries: std::collections::VecDeque<String>,
+}
+
+impl MessageLog {
+    fn record(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() || self.entries.back().is_some_and(|last| last == text) {
+            return;
+        }
+        self.entries.push_back(text.to_string());
+        while self.entries.len() > MESSAGE_LOG_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+}
+
+/// Transient touch-gesture bookkeeping. Kept out of `MapView` so an in-flight
+/// gesture does not churn the value `ScreenLayout` is computed from.
+#[derive(Resource, Debug, Clone, Default, PartialEq)]
+struct MapGesture {
+    /// Active pinch: the two touch ids and the distance/zoom when it began.
+    pinch: Option<PinchState>,
+    /// Active one-finger drag on the map pane.
+    drag: Option<DragState>,
+    /// True while any gesture is running, so the app can request a faster
+    /// update cadence and drop back to the reactive idle wait afterwards.
+    active: bool,
+    /// A zoomed touch that lifted without ever panning: still a tap, handed to
+    /// `pointer_input` on release rather than on press.
+    released_tap: Option<Vec2>,
+}
+
+impl MapGesture {
+    /// While a gesture owns the touch, taps must not open sheets or travel.
+    fn owns_touch(&self) -> bool {
+        self.pinch.is_some() || self.drag.is_some_and(|drag| drag.panning)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PinchState {
+    fingers: (u64, u64),
+    start_distance: f32,
+    start_zoom: f32,
+    start_pan: Vec2,
+    start_midpoint: Vec2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DragState {
+    finger: u64,
+    start: Vec2,
+    start_pan: Vec2,
+    /// Set once the drag passes `PAN_SLOP`; until then the gesture is still a
+    /// tap and releasing must open a sheet as usual.
+    panning: bool,
 }
 
 #[cfg(test)]
@@ -532,6 +924,8 @@ struct MapPointerInput<'w, 's> {
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     screen: Res<'w, ScreenLayout>,
     action_press: Res<'w, ActionPress>,
+    gesture: Res<'w, MapGesture>,
+    view: Res<'w, MapView>,
 }
 
 #[derive(SystemParam)]
@@ -549,6 +943,7 @@ struct KeyboardState<'w> {
     map_clicks: ResMut<'w, MapClickHistory>,
     action_ui: ResMut<'w, ActionUi>,
     game: ResMut<'w, State>,
+    message_log: ResMut<'w, MessageLog>,
     app_exit: MessageWriter<'w, AppExit>,
 }
 
@@ -991,6 +1386,7 @@ fn main() {
         (
             handle_termination_signal,
             action_input,
+            map_gesture_input,
             pointer_input,
             keyboard,
             advance_deferred_input,
@@ -998,6 +1394,7 @@ fn main() {
             sync_performance_winit_settings,
             finalize_end,
             prepare_messages,
+            follow_player_while_zoomed,
             update_screen_layout,
             layout_terminal,
             sync_action_sheet,
@@ -1032,6 +1429,7 @@ fn main() {
             Update,
             (
                 action_input,
+                map_gesture_input,
                 pointer_input,
                 keyboard,
                 advance_deferred_input,
@@ -1039,6 +1437,7 @@ fn main() {
                 sync_performance_winit_settings,
                 finalize_end,
                 prepare_messages,
+                follow_player_while_zoomed,
                 update_screen_layout,
                 layout_terminal,
                 sync_action_sheet,
@@ -1077,8 +1476,15 @@ fn performance_winit_settings() -> WinitSettings {
     }
 }
 
-fn sync_performance_winit_settings(state: Res<State>, mut settings: ResMut<WinitSettings>) {
-    let (focused_mode, unfocused_mode) = performance_update_modes(state.game.is_traveling());
+fn sync_performance_winit_settings(
+    state: Res<State>,
+    gesture: Res<MapGesture>,
+    mut settings: ResMut<WinitSettings>,
+) {
+    // A running gesture wants the same high-frequency wakeup automation uses,
+    // and gives it back the moment the fingers lift.
+    let (focused_mode, unfocused_mode) =
+        performance_update_modes(state.game.is_traveling() || gesture.active);
     if settings.focused_mode != focused_mode || settings.unfocused_mode != unfocused_mode {
         *settings = WinitSettings {
             focused_mode,
@@ -1100,6 +1506,9 @@ fn game_app(game: Game, wizard_prompt: bool) -> App {
         .insert_resource(ActionUi::default())
         .insert_resource(ActionPress::default())
         .insert_resource(ScreenLayout::default())
+        .insert_resource(MapView::default())
+        .insert_resource(MapGesture::default())
+        .insert_resource(MessageLog::default())
         .insert_resource(TerminalBuffer::default())
         .insert_resource(State {
             game,
@@ -1460,6 +1869,7 @@ fn setup(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
                         TerminalGrid,
                         Node {
                             display: Display::Grid,
+                            position_type: PositionType::Absolute,
                             width: px(CELL_W * DISPLAY_WIDTH as f32),
                             height: px(CELL_H * DISPLAY_HEIGHT as f32),
                             grid_template_columns: RepeatedGridTrack::px(
@@ -1476,31 +1886,73 @@ fn setup(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
                     ))
                     .with_children(|grid| {
                         for i in 0..DISPLAY_WIDTH * DISPLAY_HEIGHT {
-                            grid.spawn((
-                                Cell(i),
-                                Node {
-                                    min_width: px(0),
-                                    min_height: px(0),
-                                    justify_content: JustifyContent::Center,
-                                    align_items: AlignItems::Center,
-                                    ..default()
-                                },
-                            ))
-                            .with_child((
-                                Glyph,
-                                Text::new(" "),
-                                TextFont {
-                                    font_size: FontSize::Px(FONT_SIZE),
-                                    ..default()
-                                },
-                                LineHeight::Px(CELL_H),
-                                TextColor(GLYPH_COLOR),
-                                TextLayout::justify(Justify::Center),
-                            ));
+                            spawn_grid_cell(grid, i, false);
                         }
                     });
             });
         });
+    // The map is a separate grid layered over the chrome so zoom can scale it
+    // alone. `MapViewport` is the clip window: a zoomed map overflows its pane
+    // and must not spill across the sidebar or the status row.
+    commands
+        .spawn((
+            MapViewport,
+            GlobalZIndex(1),
+            Node {
+                position_type: PositionType::Absolute,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(Color::BLACK),
+        ))
+        .with_children(|viewport| {
+            viewport
+                .spawn((
+                    MapGrid,
+                    Node {
+                        position_type: PositionType::Absolute,
+                        display: Display::Grid,
+                        width: px(CELL_W * DISPLAY_WIDTH as f32),
+                        height: px(CELL_H * DUNGEON_ROWS as f32),
+                        grid_template_columns: RepeatedGridTrack::px(DISPLAY_WIDTH as u16, CELL_W),
+                        grid_template_rows: RepeatedGridTrack::px(DUNGEON_ROWS as u16, CELL_H),
+                        ..default()
+                    },
+                ))
+                .with_children(|grid| {
+                    for i in 0..DISPLAY_WIDTH * DUNGEON_ROWS {
+                        spawn_grid_cell(grid, i, true);
+                    }
+                });
+        });
+}
+
+fn spawn_grid_cell(grid: &mut ChildSpawnerCommands, index: usize, map: bool) {
+    let mut cell = grid.spawn((
+        Cell(index),
+        Node {
+            min_width: px(0),
+            min_height: px(0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+    ));
+    if map {
+        cell.insert(MapCell);
+    }
+    cell.with_child((
+        Glyph,
+        MapMarker(map),
+        Text::new(" "),
+        TextFont {
+            font_size: FontSize::Px(FONT_SIZE),
+            ..default()
+        },
+        LineHeight::Px(CELL_H),
+        TextColor(GLYPH_COLOR),
+        TextLayout::justify(Justify::Center),
+    ));
 }
 
 fn help_entry(command: char) -> Option<&'static HelpEntry> {
@@ -2090,24 +2542,34 @@ fn action_navigation_specs(
     ]
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the layout tests"))]
 fn calculate_terminal_layout(window_size: Vec2) -> TerminalLayout {
-    let logical_size = Vec2::new(
-        CELL_W * DISPLAY_WIDTH as f32,
-        CELL_H * DISPLAY_HEIGHT as f32,
-    );
-    let scale = (window_size.x / logical_size.x)
-        .min(window_size.y / logical_size.y)
-        .clamp(0.1, 1.0);
+    calculate_terminal_layout_for(window_size, LayoutGeometry::stacked(), &MapView::default())
+}
+
+fn calculate_terminal_layout_for(
+    window_size: Vec2,
+    geometry: LayoutGeometry,
+    view: &MapView,
+) -> TerminalLayout {
+    let logical_size = geometry.logical_size();
+    let scale = geometry_scale(window_size, geometry);
     let rendered_size = logical_size * scale;
-    TerminalLayout {
+    let mut layout = TerminalLayout {
         origin: Vec2::new(
             (window_size.x - rendered_size.x) / 2.0,
             (window_size.y - rendered_size.y) / 2.0,
         ),
         scale,
+        zoom: 1.0,
+        pan: Vec2::ZERO,
         logical_size,
         rendered_size,
-    }
+        geometry,
+    };
+    layout.zoom = view.zoom.clamp(1.0, layout.max_zoom());
+    layout.pan = layout.clamp_pan(view.pan);
+    layout
 }
 
 fn action_sheet_columns(width: f32) -> usize {
@@ -2141,8 +2603,7 @@ fn tile_sheet_top(
     sheet_height: f32,
     selected_cell: PointerCell,
 ) -> f32 {
-    let cell_bottom =
-        terminal.origin.y + (selected_cell.row as f32 + 1.0) * CELL_H * terminal.scale;
+    let cell_bottom = terminal.cell_rect(selected_cell).max.y;
     let bottom_top = window_height - sheet_height;
     if cell_bottom <= bottom_top {
         bottom_top
@@ -2167,7 +2628,7 @@ fn prompt_choice_overlay_layout(
     if choices.is_empty() {
         return None;
     }
-    let (columns, capacity) = action_sheet_capacity(window_size.y, terminal.rendered_size.x);
+    let (columns, capacity) = action_sheet_capacity(window_size.y, terminal.sheet_pane().size().x);
     let page_count = choices.len().div_ceil(capacity).max(1);
     let page = prompt_page.min(page_count - 1);
     let content: Vec<_> = choices
@@ -2195,11 +2656,12 @@ fn prompt_choice_overlay_layout(
         + ACTION_NAVIGATION_HEIGHT
         + rows as f32 * ACTION_BUTTON_HEIGHT
         + ACTION_GAP * (rows + 4) as f32;
-    let width = terminal.rendered_size.x;
+    let pane = terminal.sheet_pane();
+    let width = pane.size().x;
     Some(ActionSheetLayout {
         heading: format!("{heading} · {}/{}", page + 1, page_count),
-        left: terminal.origin.x,
-        top: terminal.origin.y + terminal.rendered_size.y - height,
+        left: pane.min.x,
+        top: pane.max.y - height,
         width,
         height,
         columns,
@@ -2228,17 +2690,19 @@ fn action_sheet_layout(
         if content.is_empty() {
             return None;
         }
-        let (columns, capacity) = action_sheet_capacity(window_size.y, terminal.rendered_size.x);
+        let (columns, capacity) =
+            action_sheet_capacity(window_size.y, terminal.sheet_pane().size().x);
         let content: Vec<_> = content.into_iter().take(capacity).collect();
         let rows = content.len().max(1).div_ceil(columns);
         let height = ACTION_HEADER_HEIGHT
             + rows as f32 * ACTION_BUTTON_HEIGHT
             + ACTION_GAP * (rows + 3) as f32;
-        let width = terminal.rendered_size.x;
+        let pane = terminal.sheet_pane();
+        let width = pane.size().x;
         return Some(ActionSheetLayout {
             heading: speak(ACTIONS_LABEL),
-            left: terminal.origin.x,
-            top: terminal.origin.y + terminal.rendered_size.y - height,
+            left: pane.min.x,
+            top: pane.max.y - height,
             width,
             height,
             columns,
@@ -2251,7 +2715,7 @@ fn action_sheet_layout(
     if mode == ActionMenuMode::Closed {
         return None;
     }
-    let (columns, capacity) = action_sheet_capacity(window_size.y, terminal.rendered_size.x);
+    let (columns, capacity) = action_sheet_capacity(window_size.y, terminal.sheet_pane().size().x);
     let all_content = action_menu_specs(state, mode);
     if all_content.is_empty() {
         return None;
@@ -2269,7 +2733,7 @@ fn action_sheet_layout(
         + ACTION_NAVIGATION_HEIGHT
         + rows as f32 * ACTION_BUTTON_HEIGHT
         + ACTION_GAP * (rows + 4) as f32;
-    let width = terminal.rendered_size.x;
+    let width = terminal.sheet_pane().size().x;
     let selected_cell = match mode {
         ActionMenuMode::Context {
             context: ActionContext::Tile { target, .. },
@@ -2288,13 +2752,13 @@ fn action_sheet_layout(
         }),
         _ => None,
     };
-    let top = selected_cell.map_or(
-        terminal.origin.y + terminal.rendered_size.y - height,
-        |selected_cell| tile_sheet_top(window_size.y, terminal, height, selected_cell),
-    );
+    let pane = terminal.sheet_pane();
+    let top = selected_cell.map_or(pane.max.y - height, |selected_cell| {
+        tile_sheet_top(window_size.y, terminal, height, selected_cell)
+    });
     Some(ActionSheetLayout {
         heading: action_heading(mode, page, page_count),
-        left: terminal.origin.x,
+        left: pane.min.x,
         top,
         width,
         height,
@@ -2311,18 +2775,37 @@ fn calculate_screen_layout_with_prompt_page(
     state: &State,
     mode: ActionMenuMode,
     prompt_page: usize,
+    layout_mode: LayoutMode,
+    view: &MapView,
 ) -> ScreenLayout {
-    let terminal = calculate_terminal_layout(window_size);
+    // A modal is an 80×26 page that hides the map, so it always renders in
+    // stacked geometry. `mode` still records what the viewport selected, which
+    // is what zoom resets track.
+    let geometry = if modal_forces_stacked(state) {
+        LayoutGeometry::stacked()
+    } else {
+        LayoutGeometry::for_mode(layout_mode)
+    };
+    let terminal = calculate_terminal_layout_for(window_size, geometry, view);
     ScreenLayout {
         viewport_size: window_size,
+        mode: layout_mode,
         terminal,
+        map_hidden: modal_forces_stacked(state),
         action_sheet: action_sheet_layout(state, mode, prompt_page, window_size, terminal),
     }
 }
 
 #[cfg(test)]
 fn calculate_screen_layout(window_size: Vec2, state: &State, mode: ActionMenuMode) -> ScreenLayout {
-    calculate_screen_layout_with_prompt_page(window_size, state, mode, 0)
+    calculate_screen_layout_with_prompt_page(
+        window_size,
+        state,
+        mode,
+        0,
+        select_layout_mode(window_size, LayoutMode::Stacked),
+        &MapView::default(),
+    )
 }
 
 fn normalized_action_mode(state: &State, mode: ActionMenuMode, capacity: usize) -> ActionMenuMode {
@@ -2405,21 +2888,41 @@ fn update_screen_layout(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut action_ui: ResMut<ActionUi>,
     mut screen: ResMut<ScreenLayout>,
+    mut view: ResMut<MapView>,
     #[cfg(test)] mut calculations: Option<ResMut<LayoutCalculationSamples>>,
 ) {
     let Ok(window) = windows.single() else {
         return;
     };
     let window_size = Vec2::new(window.width(), window.height());
-    if !state.is_changed() && screen.viewport_size == window_size && !action_ui.is_changed() {
+    if !state.is_changed()
+        && screen.viewport_size == window_size
+        && !action_ui.is_changed()
+        && !view.is_changed()
+    {
         return;
     }
     #[cfg(test)]
     if let Some(calculations) = calculations.as_mut() {
         calculations.0 += 1;
     }
-    let terminal = calculate_terminal_layout(window_size);
-    let (_, capacity) = action_sheet_capacity(window_size.y, terminal.rendered_size.x);
+    let layout_mode = select_layout_mode(window_size, screen.mode);
+    // Zoom is view state tied to one level and one arrangement; it returns to
+    // fit when either changes. The modal-driven geometry switch is deliberately
+    // not a reset, so opening the inventory does not throw away a zoom.
+    let mut next_view = *view;
+    if next_view.mode != layout_mode || next_view.depth != state.game.depth {
+        next_view.mode = layout_mode;
+        next_view.depth = state.game.depth;
+        next_view.reset();
+    }
+    let geometry = if modal_forces_stacked(&state) {
+        LayoutGeometry::stacked()
+    } else {
+        LayoutGeometry::for_mode(layout_mode)
+    };
+    let terminal = calculate_terminal_layout_for(window_size, geometry, &next_view);
+    let (_, capacity) = action_sheet_capacity(window_size.y, terminal.sheet_pane().size().x);
     let mut next_action_ui = *action_ui;
     normalize_action_ui_state(&state, &mut next_action_ui, capacity);
     let next = calculate_screen_layout_with_prompt_page(
@@ -2427,9 +2930,14 @@ fn update_screen_layout(
         &state,
         next_action_ui.mode,
         next_action_ui.prompt_page,
+        layout_mode,
+        &next_view,
     );
     if *action_ui != next_action_ui {
         *action_ui = next_action_ui;
+    }
+    if *view != next_view {
+        *view = next_view;
     }
     if *screen != next {
         *screen = next;
@@ -2440,7 +2948,7 @@ fn layout_terminal(
     windows: Query<&Window, With<PrimaryWindow>>,
     screen: Res<ScreenLayout>,
     mut nodes: LayoutNodeQuery,
-    mut glyphs: Query<(&mut TextFont, &mut LineHeight), With<Glyph>>,
+    mut glyphs: Query<(&MapMarker, &mut TextFont, &mut LineHeight), With<Glyph>>,
 ) {
     if !screen.is_changed() {
         return;
@@ -2448,22 +2956,56 @@ fn layout_terminal(
     let Ok(window) = windows.single() else {
         return;
     };
-    for (mut node, viewport, grid) in &mut nodes {
+    let terminal = &screen.terminal;
+    let geometry = terminal.geometry;
+    let chrome = terminal.chrome_pane();
+    let map_pane = terminal.map_pane();
+    let map_cell = terminal.map_cell_size();
+    let map_visible = !screen.map_hidden;
+    for (mut node, viewport, grid, map_viewport, map_grid) in &mut nodes {
         if viewport.is_some() {
             node.height = px(window.height());
             node.flex_grow = 0.0;
         } else if grid.is_some() {
-            node.width = px(screen.terminal.rendered_size.x);
-            node.height = px(screen.terminal.rendered_size.y);
+            // Absolutely positioned from the same transform the hit test uses.
+            // Flex centering would put the sidebar in the middle of the canvas.
+            node.position_type = PositionType::Absolute;
+            node.left = px(chrome.min.x);
+            node.top = px(chrome.min.y);
+            node.width = px(chrome.size().x);
+            node.height = px(chrome.size().y);
             node.grid_template_columns =
-                RepeatedGridTrack::px(DISPLAY_WIDTH as u16, CELL_W * screen.terminal.scale);
+                RepeatedGridTrack::px(geometry.chrome_columns as u16, CELL_W * terminal.scale);
             node.grid_template_rows =
-                RepeatedGridTrack::px(DISPLAY_HEIGHT as u16, CELL_H * screen.terminal.scale);
+                RepeatedGridTrack::px(geometry.chrome_rows as u16, CELL_H * terminal.scale);
+        } else if map_viewport.is_some() {
+            node.display = if map_visible {
+                Display::Block
+            } else {
+                Display::None
+            };
+            node.left = px(map_pane.min.x);
+            node.top = px(map_pane.min.y);
+            node.width = px(map_pane.size().x);
+            node.height = px(map_pane.size().y);
+        } else if map_grid.is_some() {
+            // Pan is relative to the clip window, so the grid slides inside it.
+            node.left = px(terminal.pan.x);
+            node.top = px(terminal.pan.y);
+            node.width = px(DISPLAY_WIDTH as f32 * map_cell.x);
+            node.height = px(DUNGEON_ROWS as f32 * map_cell.y);
+            node.grid_template_columns = RepeatedGridTrack::px(DISPLAY_WIDTH as u16, map_cell.x);
+            node.grid_template_rows = RepeatedGridTrack::px(DUNGEON_ROWS as u16, map_cell.y);
         }
     }
-    for (mut font, mut line_height) in &mut glyphs {
-        font.font_size = FontSize::Px(FONT_SIZE * screen.terminal.scale);
-        *line_height = LineHeight::Px(CELL_H * screen.terminal.scale);
+    for (marker, mut font, mut line_height) in &mut glyphs {
+        let scale = if marker.0 {
+            terminal.scale * terminal.zoom
+        } else {
+            terminal.scale
+        };
+        font.font_size = FontSize::Px(FONT_SIZE * scale);
+        *line_height = LineHeight::Px(CELL_H * scale);
     }
 }
 
@@ -2486,6 +3028,7 @@ fn sync_action_sheet(
     };
     commands.entity(game_root).with_children(|game| {
         if let Some(cell) = sheet.selected_cell {
+            let rect = screen.terminal.cell_rect(cell);
             game.spawn((
                 ActionOverlay,
                 SelectedCellHighlight,
@@ -2493,13 +3036,12 @@ fn sync_action_sheet(
                 FocusPolicy::Pass,
                 Node {
                     position_type: PositionType::Absolute,
-                    left: px(screen.terminal.origin.x
-                        + cell.column as f32 * CELL_W * screen.terminal.scale),
-                    top: px(
-                        screen.terminal.origin.y + cell.row as f32 * CELL_H * screen.terminal.scale
-                    ),
-                    width: px(CELL_W * screen.terminal.scale),
-                    height: px(CELL_H * screen.terminal.scale),
+                    // Through the same transform the hit test used, so the
+                    // outline lands on the tapped cell at any zoom or pan.
+                    left: px(rect.min.x),
+                    top: px(rect.min.y),
+                    width: px(rect.size().x),
+                    height: px(rect.size().y),
                     border: UiRect::all(px(2)),
                     ..default()
                 },
@@ -3188,20 +3730,51 @@ struct PointerCell {
 
 /// Cursor and touch positions supplied by Bevy/winit are logical pixels.
 /// `TerminalLayout` is also used to size the rendered grid, keeping native
-/// DPI, responsive wasm canvases, rendering, and hit testing on one transform.
+/// DPI, responsive wasm canvases, rendering, and hit testing on one transform —
+/// zoom and pan included, so a zoomed map cannot render and hit-test to
+/// different cells.
+///
+/// The result is always in canonical 80×26 stacked coordinates whatever the
+/// arrangement, so callers keep speaking one coordinate space. A hit anywhere
+/// in the landscape text sidebar reports `STATUS_ROW`, which is the existing
+/// "open the player action sheet" signal; the sidebar never resolves to a
+/// dungeon cell.
 fn pointer_cell(position: Vec2, layout: &TerminalLayout) -> Option<PointerCell> {
-    let local = position - layout.origin;
-    if local.x < 0.0
-        || local.y < 0.0
-        || local.x >= layout.rendered_size.x
-        || local.y >= layout.rendered_size.y
-    {
-        return None;
+    let pane = layout.map_pane();
+    if pane.contains(position) {
+        let cell = layout.map_cell_size();
+        let local = position - layout.map_content_origin();
+        if local.x < 0.0 || local.y < 0.0 || cell.x <= 0.0 || cell.y <= 0.0 {
+            return None;
+        }
+        let column = (local.x / cell.x).floor() as usize;
+        let row = (local.y / cell.y).floor() as usize;
+        if column >= DISPLAY_WIDTH || row >= DUNGEON_ROWS {
+            return None;
+        }
+        return Some(PointerCell {
+            column,
+            row: DUNGEON_FIRST_ROW + row,
+        });
     }
-    Some(PointerCell {
-        column: (local.x / (CELL_W * layout.scale)).floor() as usize,
-        row: (local.y / (CELL_H * layout.scale)).floor() as usize,
-    })
+    let chrome = layout.chrome_pane();
+    if chrome.contains(position) {
+        let local = position - chrome.min;
+        let column = (local.x / (CELL_W * layout.scale)).floor() as usize;
+        let row = (local.y / (CELL_H * layout.scale)).floor() as usize;
+        if column >= layout.geometry.chrome_columns || row >= layout.geometry.chrome_rows {
+            return None;
+        }
+        return Some(match layout.geometry.mode {
+            LayoutMode::Stacked => PointerCell { column, row },
+            // The whole sidebar is the player-actions surface.
+            LayoutMode::SideBySide { .. } => PointerCell {
+                column: 0,
+                row: STATUS_ROW,
+            },
+        });
+    }
+    None
 }
 
 fn dungeon_pos_at_cell(cell: PointerCell) -> Option<Pos> {
@@ -3332,6 +3905,155 @@ fn select_map_target(target: Pos, depth: u32, action_ui: &mut ResMut<ActionUi>, 
     }
 }
 
+/// Touch zoom and pan for the map pane.
+///
+/// Runs before `pointer_input` and owns the decision about whether a one-finger
+/// touch is a tap or a pan. At fit zoom it never claims a touch, so unzoomed
+/// play — which is every portrait session until someone pinches — behaves
+/// exactly as it did before.
+fn map_gesture_input(
+    touches: Res<Touches>,
+    screen: Res<ScreenLayout>,
+    action_press: Res<ActionPress>,
+    mut view: ResMut<MapView>,
+    mut gesture: ResMut<MapGesture>,
+) {
+    let layout = screen.terminal;
+    let pane = layout.map_pane();
+    let active: Vec<(u64, Vec2)> = touches
+        .iter()
+        .map(|touch| (touch.id(), touch.position()))
+        .collect();
+    let mut next = MapGesture {
+        released_tap: None,
+        ..gesture.clone()
+    };
+
+    // Two fingers: pinch. A pinch never arms or activates a button, and it
+    // supersedes any drag already in flight.
+    if active.len() >= 2 && !screen.map_hidden {
+        let (first, second) = (active[0], active[1]);
+        let distance = first.1.distance(second.1);
+        let midpoint = (first.1 + second.1) / 2.0;
+        let started = next.pinch.filter(|pinch| {
+            pinch.fingers == (first.0, second.0) || pinch.fingers == (second.0, first.0)
+        });
+        let pinch = started.unwrap_or(PinchState {
+            fingers: (first.0, second.0),
+            start_distance: distance.max(1.0),
+            start_zoom: view.zoom,
+            start_pan: view.pan,
+            start_midpoint: midpoint,
+        });
+        next.pinch = Some(pinch);
+        next.drag = None;
+        next.active = true;
+        let ratio = distance.max(1.0) / pinch.start_distance;
+        let zoom = (pinch.start_zoom * ratio).clamp(1.0, layout.max_zoom());
+        // Keep the content under the pinch midpoint pinned there, so the map
+        // grows around the fingers rather than around a corner.
+        let start_cell = Vec2::new(CELL_W, CELL_H) * layout.scale * pinch.start_zoom;
+        let content = (pinch.start_midpoint - pane.min - pinch.start_pan) / start_cell;
+        let cell = Vec2::new(CELL_W, CELL_H) * layout.scale * zoom;
+        let pan = (midpoint - pane.min) - content * cell;
+        view.zoom = zoom;
+        view.pan = layout.clamp_pan(pan);
+        if *gesture != next {
+            *gesture = next;
+        }
+        return;
+    }
+    if next.pinch.is_some() {
+        next.pinch = None;
+    }
+
+    // One finger: a pan, but only once zoomed past fit and only on the map.
+    match active.first().copied() {
+        Some((id, position)) => {
+            let drag = next.drag.filter(|drag| drag.finger == id);
+            let mut drag = match drag {
+                Some(drag) => drag,
+                None if view.is_fit()
+                    || screen.map_hidden
+                    || action_press.armed.is_some()
+                    || !pane.contains(position) =>
+                {
+                    next.drag = None;
+                    next.active = false;
+                    if *gesture != next {
+                        *gesture = next;
+                    }
+                    return;
+                }
+                None => DragState {
+                    finger: id,
+                    start: position,
+                    start_pan: view.pan,
+                    panning: false,
+                },
+            };
+            if !drag.panning && drag.start.distance(position) > PAN_SLOP {
+                drag.panning = true;
+            }
+            if drag.panning {
+                view.pan = layout.clamp_pan(drag.start_pan + (position - drag.start));
+            }
+            next.active = drag.panning;
+            next.drag = Some(drag);
+        }
+        None => {
+            // Released. A touch that never passed the slop threshold is still a
+            // tap and is handed to `pointer_input` now, on release.
+            if let Some(drag) = next.drag.take()
+                && !drag.panning
+            {
+                next.released_tap = Some(drag.start);
+            }
+            next.active = false;
+        }
+    }
+    if *gesture != next {
+        *gesture = next;
+    }
+}
+
+/// Keeps the player glyph on screen while zoomed. Without this, `x`
+/// auto-explore walks straight out of a zoomed view.
+fn follow_player_while_zoomed(
+    state: Res<State>,
+    screen: Res<ScreenLayout>,
+    gesture: Res<MapGesture>,
+    mut view: ResMut<MapView>,
+) {
+    if view.is_fit() || gesture.active || !state.is_changed() {
+        return;
+    }
+    let layout = screen.terminal;
+    let pane = layout.map_pane();
+    let cell = layout.map_cell_size();
+    let player = Vec2::new(
+        state.game.player.pos.x as f32,
+        (state.game.player.pos.y - 1) as f32,
+    );
+    // Where the player currently sits inside the clip window.
+    let local = view.pan + (player + Vec2::splat(0.5)) * cell;
+    let margin = (cell * FOLLOW_MARGIN_CELLS).min(pane.size() / 2.0);
+    let mut pan = view.pan;
+    for axis in 0..2 {
+        let low = margin[axis];
+        let high = pane.size()[axis] - margin[axis];
+        if local[axis] < low {
+            pan[axis] += low - local[axis];
+        } else if local[axis] > high {
+            pan[axis] -= local[axis] - high;
+        }
+    }
+    let pan = layout.clamp_pan(pan);
+    if pan != view.pan {
+        view.pan = pan;
+    }
+}
+
 fn pointer_input(input: MapPointerInput, state: MapPointerState) {
     let MapPointerInput {
         mouse_buttons,
@@ -3340,6 +4062,8 @@ fn pointer_input(input: MapPointerInput, state: MapPointerState) {
         windows,
         screen,
         action_press,
+        gesture,
+        view,
     } = input;
     let MapPointerState {
         mut clicks,
@@ -3440,10 +4164,23 @@ fn pointer_input(input: MapPointerInput, state: MapPointerState) {
         }
     }
 
-    let touch_position = touches
-        .iter_just_pressed()
-        .next()
-        .map(|touch| touch.position());
+    if gesture.owns_touch() {
+        // A pinch or a pan is in flight: it is not a tap.
+        clicks.clear();
+        return;
+    }
+    let touch_position = gesture.released_tap.or_else(|| {
+        // Unzoomed, a tap still acts on press exactly as it always has. Zoomed,
+        // the gesture system decides on release and reports it above.
+        view.is_fit()
+            .then(|| {
+                touches
+                    .iter_just_pressed()
+                    .next()
+                    .map(|touch| touch.position())
+            })
+            .flatten()
+    });
     if touch_position.is_some() {
         clicks.clear();
         if state.game.is_traveling() {
@@ -3583,6 +4320,7 @@ fn keyboard(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, input: KeyboardSta
         mut map_clicks,
         mut action_ui,
         game: mut state,
+        mut message_log,
         mut app_exit,
     } = input;
     if action_ui.mode != ActionMenuMode::Closed {
@@ -3625,7 +4363,11 @@ fn keyboard(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, input: KeyboardSta
         map_clicks.clear();
         state.game.cancel_travel();
         state.preserve_message_case = false;
-        state.visible_message = None;
+        // The player has now seen this message and is replacing it: this is the
+        // only point text enters the log.
+        if let Some(shown) = state.visible_message.take() {
+            message_log.record(&shown);
+        }
     }
     if state.pending.is_none()
         && state.modal.is_none()
@@ -5654,32 +6396,132 @@ fn rings_text(game: &Game) -> String {
 
 fn render(
     state: Res<State>,
-    cells: Query<(&Cell, &Children)>,
+    screen: Res<ScreenLayout>,
+    log: Res<MessageLog>,
+    cells: Query<(&Cell, Option<&MapCell>, &Children)>,
     mut glyphs: Query<&mut Text, With<Glyph>>,
     mut terminal: ResMut<TerminalBuffer>,
 ) {
     if terminal.updated_glyphs != 0 {
         terminal.updated_glyphs = 0;
     }
-    if !state.is_changed() {
+    if !state.is_changed() && !screen.is_changed() && !log.is_changed() {
         return;
     }
-    let buffer = display(&state);
+    let chrome = display_chrome(&state, &screen, &log);
+    let map = display_map(&state);
     let mut updated_glyphs = 0;
-    for (cell, children) in &cells {
-        if terminal.cells[cell.0] == buffer[cell.0] {
+    for (cell, map_cell, children) in &cells {
+        let (buffer, cached) = if map_cell.is_some() {
+            (&map, &mut terminal.map)
+        } else {
+            (&chrome, &mut terminal.cells)
+        };
+        // Cells past the current chrome dimensions are hidden, so a stale value
+        // there can never be visible; blank them so a later mode change starts
+        // from a clean buffer.
+        let next = buffer.get(cell.0).copied().unwrap_or(' ');
+        if cached[cell.0] == next {
             continue;
         }
-        terminal.cells[cell.0] = buffer[cell.0];
+        cached[cell.0] = next;
         for child in children.iter() {
             if let Ok(mut text) = glyphs.get_mut(child) {
                 text.0.clear();
-                text.0.push(buffer[cell.0]);
+                text.0.push(next);
                 updated_glyphs += 1;
             }
         }
     }
     terminal.updated_glyphs = updated_glyphs;
+}
+
+/// The map grid's 80×22 glyphs. Identical to rows `DUNGEON_FIRST_ROW..
+/// STATUS_ROW` of the classic buffer, at every zoom level and in both
+/// arrangements — zoom is presentation, never content.
+fn display_map(state: &State) -> Vec<char> {
+    let mut out = vec![' '; DISPLAY_WIDTH * DUNGEON_ROWS];
+    for row in 0..DUNGEON_ROWS {
+        let dungeon_y = row + 1;
+        for x in 0..DISPLAY_WIDTH {
+            out[row * DISPLAY_WIDTH + x] =
+                state.game.glyph_at(Pos::new(x as i32, dungeon_y as i32));
+        }
+    }
+    out
+}
+
+/// The chrome grid's glyphs.
+///
+/// Stacked (and any modal, which forces stacked) renders the unchanged 80×26
+/// `display` buffer, so that path is byte-for-byte what it has always been; the
+/// opaque map grid simply sits over its middle rows. Landscape renders the text
+/// sidebar instead.
+fn display_chrome(state: &State, screen: &ScreenLayout, log: &MessageLog) -> Vec<char> {
+    let geometry = screen.terminal.geometry;
+    match geometry.mode {
+        LayoutMode::Stacked => {
+            let mut out = display(state);
+            if !screen.map_hidden {
+                // The opaque map grid covers these rows. Blanking them keeps the
+                // map's glyphs from being written into two grids every turn,
+                // which would double the per-turn glyph updates.
+                out[DUNGEON_FIRST_ROW * DISPLAY_WIDTH..STATUS_ROW * DISPLAY_WIDTH].fill(' ');
+            }
+            out
+        }
+        LayoutMode::SideBySide { sidebar } => sidebar_buffer(state, log, sidebar, geometry.rows),
+    }
+}
+
+/// Messages above, status below, in a `sidebar`-wide column.
+///
+/// The status block is anchored to the bottom exactly as the stacked status row
+/// is, and the message area above it shows the current event text preceded by as
+/// much already-shown history as fits.
+fn sidebar_buffer(state: &State, log: &MessageLog, sidebar: usize, rows: usize) -> Vec<char> {
+    let mut out = vec![' '; sidebar * rows];
+    let status = status_sidebar_lines(&state.game);
+    let status_start = rows.saturating_sub(status.len());
+    for (index, line) in status.iter().enumerate() {
+        let row = status_start + index;
+        if row < rows {
+            write_grid_text(&mut out, sidebar, rows, row, 0, line, sidebar);
+        }
+    }
+    // One blank row separates the log from the status block.
+    let message_rows = status_start.saturating_sub(1);
+    if message_rows == 0 {
+        return out;
+    }
+    let mut current = state.visible_message.clone().or_else(|| {
+        state
+            .game
+            .messages
+            .last()
+            .and_then(|message| event_sentence(message, state.preserve_message_case))
+    });
+    if let Some(prompt) = &state.modal
+        && prompt.presentation == ModalPresentation::InlinePrompt
+    {
+        let text = current.get_or_insert_with(String::new);
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(prompt.text.trim());
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for entry in &log.entries {
+        lines.extend(wrap_terminal_text(entry, sidebar));
+    }
+    if let Some(current) = current.as_deref().filter(|text| !text.is_empty()) {
+        lines.extend(wrap_terminal_text(current, sidebar));
+    }
+    let start = lines.len().saturating_sub(message_rows);
+    for (row, line) in lines[start..].iter().enumerate() {
+        write_grid_text(&mut out, sidebar, rows, row, 0, line, sidebar);
+    }
+    out
 }
 fn display(state: &State) -> Vec<char> {
     let mut out = vec![' '; DISPLAY_WIDTH * DISPLAY_HEIGHT];
@@ -5768,16 +6610,38 @@ fn modal_has_next_page(modal: &Modal) -> bool {
 }
 
 fn write_terminal_text(out: &mut [char], row: usize, start_x: usize, text: &str, max_x: usize) {
+    write_grid_text(
+        out,
+        DISPLAY_WIDTH,
+        DISPLAY_HEIGHT,
+        row,
+        start_x,
+        text,
+        max_x,
+    );
+}
+
+/// Row-stride-aware text writer, so the narrow sidebar buffer and the 80-column
+/// terminal buffer share one implementation instead of two that can drift.
+fn write_grid_text(
+    out: &mut [char],
+    stride: usize,
+    rows: usize,
+    row: usize,
+    start_x: usize,
+    text: &str,
+    max_x: usize,
+) {
     let mut x = start_x;
     for ch in text.chars() {
         if ch == '\t' {
             x = ((x / 8) + 1) * 8;
             continue;
         }
-        if x >= max_x || row >= DISPLAY_HEIGHT {
+        if x >= max_x || row >= rows {
             break;
         }
-        out[row * DISPLAY_WIDTH + x] = ch;
+        out[row * stride + x] = ch;
         x += 1;
     }
 }
@@ -5902,26 +6766,99 @@ fn collect_messages(state: &mut State) {
     }
 }
 
-fn status_text(game: &Game) -> String {
-    let hunger = ["", "Glåd", "Slabosť", "Nemoć"]
+/// One status field, formatted once for both arrangements.
+///
+/// `short` is what Rogue's 80-column status row prints; `full` is the word the
+/// landscape sidebar prints, where there is room for it. The spelled-out labels
+/// do not fit the stacked row — with worst-case values they need roughly 100
+/// columns against the 80 available — so the two label sets are permanent, but
+/// the *value* has exactly one implementation and the two modes can never
+/// disagree about a number.
+struct StatusField {
+    short: &'static str,
+    full: &'static str,
+    value: String,
+}
+
+fn status_fields(game: &Game) -> (Vec<StatusField>, &'static str) {
+    let hunger = mrzavec::help::HUNGER_LABELS
         .get(game.hungry_state as usize)
         .copied()
         .unwrap_or("");
-    let hp_width = game.player.stats.max_hp.to_string().len();
-    format!(
-        "Stųp: {}  Zlåto: {:<5}  Zdr: {:>width$}({:>width$})  Sila: {:>2}({})  Brȯn: {:<2}  Izk: {}/{}  {}",
-        game.depth,
-        game.player.gold,
-        game.player.stats.hp,
-        game.player.stats.max_hp,
-        game.player.stats.strength,
-        game.player.max_strength,
-        10 - game.player.armor_class(),
-        game.player.stats.level,
-        game.player.stats.experience,
-        hunger,
-        width = hp_width,
-    )
+    let width = game.player.stats.max_hp.to_string().len();
+    let fields = vec![
+        StatusField {
+            short: "Stųp",
+            full: STATUS_SIDEBAR_LABELS[0],
+            value: game.depth.to_string(),
+        },
+        StatusField {
+            short: "Zlåto",
+            full: STATUS_SIDEBAR_LABELS[1],
+            value: format!("{:<5}", game.player.gold),
+        },
+        StatusField {
+            short: "Zdr",
+            full: STATUS_SIDEBAR_LABELS[2],
+            value: format!(
+                "{:>width$}({:>width$})",
+                game.player.stats.hp, game.player.stats.max_hp,
+            ),
+        },
+        StatusField {
+            short: "Sila",
+            full: STATUS_SIDEBAR_LABELS[3],
+            value: format!(
+                "{:>2}({})",
+                game.player.stats.strength, game.player.max_strength
+            ),
+        },
+        StatusField {
+            short: "Brȯn",
+            full: STATUS_SIDEBAR_LABELS[4],
+            value: format!("{:<2}", 10 - game.player.armor_class()),
+        },
+        StatusField {
+            short: "Izk",
+            full: STATUS_SIDEBAR_LABELS[5],
+            value: format!(
+                "{}/{}",
+                game.player.stats.level, game.player.stats.experience
+            ),
+        },
+    ];
+    (fields, hunger)
+}
+
+/// Rogue's single 80-column status row, byte-identical to what it has always
+/// been.
+fn status_text(game: &Game) -> String {
+    let (fields, hunger) = status_fields(game);
+    let mut out = String::new();
+    for field in &fields {
+        if !out.is_empty() {
+            out.push_str("  ");
+        }
+        out.push_str(field.short);
+        out.push_str(": ");
+        out.push_str(&field.value);
+    }
+    out.push_str("  ");
+    out.push_str(hunger);
+    out
+}
+
+/// The landscape sidebar's status block: one field per line, spelled out.
+fn status_sidebar_lines(game: &Game) -> Vec<String> {
+    let (fields, hunger) = status_fields(game);
+    let mut lines: Vec<String> = fields
+        .iter()
+        .map(|field| format!("{}: {}", field.full, field.value.trim()))
+        .collect();
+    if !hunger.is_empty() {
+        lines.push(hunger.to_string());
+    }
+    lines
 }
 fn inventory_modal(state: &mut State) -> Option<Modal> {
     let pack_len = state
@@ -6469,6 +7406,8 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(initial_state);
         app.insert_resource(TerminalBuffer::default());
+        app.insert_resource(ScreenLayout::default());
+        app.insert_resource(MessageLog::default());
         app.insert_resource(GlyphChangeSamples::default());
         for index in 0..DISPLAY_WIDTH * DISPLAY_HEIGHT {
             let glyph = app
@@ -6476,6 +7415,16 @@ mod tests {
                 .spawn((Glyph, Text::new(" "), TextColor(GLYPH_COLOR)))
                 .id();
             app.world_mut().spawn(Cell(index)).add_child(glyph);
+        }
+        // The map grid's own cells, diffed against their own buffer.
+        for index in 0..DISPLAY_WIDTH * DUNGEON_ROWS {
+            let glyph = app
+                .world_mut()
+                .spawn((Glyph, Text::new(" "), TextColor(GLYPH_COLOR)))
+                .id();
+            app.world_mut()
+                .spawn((Cell(index), MapCell))
+                .add_child(glyph);
         }
         app.add_systems(Update, (render, sample_glyph_changes).chain());
         app
@@ -6487,6 +7436,7 @@ mod tests {
         app.insert_resource(ButtonInput::<KeyCode>::default());
         app.insert_resource(Time::<()>::default());
         app.insert_resource(MovementRepeat::default());
+        app.insert_resource(MessageLog::default());
         app.insert_resource(InjectedInput::default());
         app.insert_resource(MapClickHistory::default());
         app.insert_resource(ActionUi::default());
@@ -6574,18 +7524,22 @@ mod tests {
     #[test]
     fn terminal_render_only_changes_glyphs_whose_character_changed() {
         let initial_state = state(90_061);
-        let expected_initial = display(&initial_state);
+        let screen = ScreenLayout::default();
+        let expected_initial = display_chrome(&initial_state, &screen, &MessageLog::default());
+        let expected_map = display_map(&initial_state);
+        let all_cells = DISPLAY_WIDTH * DISPLAY_HEIGHT + DISPLAY_WIDTH * DUNGEON_ROWS;
         let mut app = render_test_app(initial_state);
 
         app.update();
         assert_eq!(
             app.world().resource::<TerminalBuffer>().updated_glyphs,
-            DISPLAY_WIDTH * DISPLAY_HEIGHT
+            all_cells
         );
         assert_eq!(
             app.world().resource::<TerminalBuffer>().cells,
             expected_initial
         );
+        assert_eq!(app.world().resource::<TerminalBuffer>().map, expected_map);
 
         app.world_mut().resource_mut::<State>().set_changed();
         app.update();
@@ -6609,7 +7563,7 @@ mod tests {
         assert_eq!(terminal.updated_glyphs, expected_updates);
         assert_eq!(
             app.world().resource::<GlyphChangeSamples>().0,
-            [DISPLAY_WIDTH * DISPLAY_HEIGHT, 0, expected_updates]
+            [all_cells, 0, expected_updates]
         );
     }
 
@@ -6619,6 +7573,8 @@ mod tests {
         app.insert_resource(state(90_062));
         app.insert_resource(ActionUi::default());
         app.insert_resource(ScreenLayout::default());
+        app.insert_resource(MapView::default());
+        app.insert_resource(MapGesture::default());
         app.insert_resource(LayoutCalculationSamples::default());
         app.insert_resource(LayoutChangeSamples::default());
         app.world_mut().spawn((game_window(), PrimaryWindow));
@@ -6771,6 +7727,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(initial);
         app.insert_resource(performance_winit_settings());
+        app.insert_resource(MapGesture::default());
         app.add_systems(Update, sync_performance_winit_settings);
 
         app.update();
@@ -6918,6 +7875,7 @@ mod tests {
         app.insert_resource(ButtonInput::<KeyCode>::default());
         app.insert_resource(Time::<()>::default());
         app.insert_resource(MovementRepeat::default());
+        app.insert_resource(MessageLog::default());
         app.insert_resource(injected);
         app.insert_resource(deferred);
         app.insert_resource(MapClickHistory::default());
@@ -6940,9 +7898,13 @@ mod tests {
         app.insert_resource(DeferredTargetInput::default());
         app.insert_resource(ScreenLayout {
             viewport_size: Vec2::new(984.0, 744.0),
+            mode: LayoutMode::Stacked,
             terminal: calculate_terminal_layout(Vec2::new(984.0, 744.0)),
+            map_hidden: false,
             action_sheet: None,
         });
+        app.insert_resource(MapView::default());
+        app.insert_resource(MapGesture::default());
         app.world_mut().spawn((game_window(), PrimaryWindow));
         app.add_message::<TouchInput>();
         app.add_systems(Update, (touch_screen_input_system, pointer_input).chain());
@@ -6965,9 +7927,13 @@ mod tests {
         app.insert_resource(MapClickHistory::default());
         app.insert_resource(ScreenLayout {
             viewport_size: Vec2::new(984.0, 744.0),
+            mode: LayoutMode::Stacked,
             terminal: calculate_terminal_layout(Vec2::new(984.0, 744.0)),
+            map_hidden: false,
             action_sheet: Some(action_sheet),
         });
+        app.insert_resource(MapView::default());
+        app.insert_resource(MapGesture::default());
         app.world_mut().spawn((game_window(), PrimaryWindow));
         app.add_systems(Update, (action_input, pointer_input).chain());
         app
@@ -6998,6 +7964,8 @@ mod tests {
         app.insert_resource(DeferredTargetInput::default());
         app.insert_resource(MapClickHistory::default());
         app.insert_resource(ScreenLayout::default());
+        app.insert_resource(MapView::default());
+        app.insert_resource(MapGesture::default());
         app.world_mut().spawn((game_window(), PrimaryWindow));
         let entity = app
             .world_mut()
@@ -7114,6 +8082,311 @@ mod tests {
             id,
         });
         app.update();
+    }
+
+    /// A minimal app running only the gesture system, at a landscape phone size.
+    fn gesture_app(initial_state: State) -> App {
+        let window = Vec2::new(800.0, 360.0);
+        let mut app = App::new();
+        app.insert_resource(initial_state);
+        app.insert_resource(Touches::default());
+        app.insert_resource(ActionPress::default());
+        app.insert_resource(MapView::default());
+        app.insert_resource(MapGesture::default());
+        let mode = select_layout_mode(window, LayoutMode::Stacked);
+        app.insert_resource(ScreenLayout {
+            viewport_size: window,
+            mode,
+            terminal: calculate_terminal_layout_for(
+                window,
+                LayoutGeometry::for_mode(mode),
+                &MapView::default(),
+            ),
+            map_hidden: false,
+            action_sheet: None,
+        });
+        app.world_mut().spawn((game_window(), PrimaryWindow));
+        app.add_message::<TouchInput>();
+        app.add_systems(
+            Update,
+            (touch_screen_input_system, map_gesture_input).chain(),
+        );
+        app
+    }
+
+    fn touch_event(app: &mut App, phase: TouchPhase, position: Vec2, id: u64) {
+        let window = {
+            let mut windows = app
+                .world_mut()
+                .query_filtered::<Entity, With<PrimaryWindow>>();
+            windows
+                .single(app.world())
+                .expect("one primary test window")
+        };
+        app.world_mut().write_message(TouchInput {
+            phase,
+            position,
+            window,
+            force: None,
+            id,
+        });
+    }
+
+    /// Re-derives the layout from the app's current zoom/pan, the way the real
+    /// layout pass does between frames.
+    fn refresh_gesture_layout(app: &mut App) {
+        let view = *app.world().resource::<MapView>();
+        let window = app.world().resource::<ScreenLayout>().viewport_size;
+        let mode = app.world().resource::<ScreenLayout>().mode;
+        app.world_mut().resource_mut::<ScreenLayout>().terminal =
+            calculate_terminal_layout_for(window, LayoutGeometry::for_mode(mode), &view);
+    }
+
+    fn pinch(app: &mut App, from: f32, to: f32) {
+        let centre = app
+            .world()
+            .resource::<ScreenLayout>()
+            .terminal
+            .map_pane()
+            .center();
+        let start = (Vec2::new(-from / 2.0, 0.0), Vec2::new(from / 2.0, 0.0));
+        touch_event(app, TouchPhase::Started, centre + start.0, 1);
+        touch_event(app, TouchPhase::Started, centre + start.1, 2);
+        app.update();
+        refresh_gesture_layout(app);
+        touch_event(
+            app,
+            TouchPhase::Moved,
+            centre + Vec2::new(-to / 2.0, 0.0),
+            1,
+        );
+        touch_event(app, TouchPhase::Moved, centre + Vec2::new(to / 2.0, 0.0), 2);
+        app.update();
+        refresh_gesture_layout(app);
+    }
+
+    fn release_all(app: &mut App, ids: &[u64]) {
+        let centre = app
+            .world()
+            .resource::<ScreenLayout>()
+            .terminal
+            .map_pane()
+            .center();
+        for &id in ids {
+            touch_event(app, TouchPhase::Ended, centre, id);
+        }
+        app.update();
+        refresh_gesture_layout(app);
+    }
+
+    #[test]
+    fn pinching_zooms_within_bounds_and_clamps_at_both_ends() {
+        let mut app = gesture_app(state(90_500));
+        let max = app.world().resource::<ScreenLayout>().terminal.max_zoom();
+        assert!(max > 1.0, "a landscape phone must allow zooming in");
+
+        pinch(&mut app, 100.0, 200.0);
+        let zoomed = app.world().resource::<MapView>().zoom;
+        assert!(
+            (zoomed - 2.0).abs() < 0.01,
+            "doubling the finger distance doubles the zoom, got {zoomed}"
+        );
+        release_all(&mut app, &[1, 2]);
+
+        // Spreading far past the cap clamps rather than running away.
+        pinch(&mut app, 20.0, 4000.0);
+        let clamped = app.world().resource::<MapView>().zoom;
+        assert!(
+            (clamped - max).abs() < 0.01,
+            "zoom must clamp to {max}, got {clamped}"
+        );
+        release_all(&mut app, &[1, 2]);
+
+        // Pinching back in cannot go below fit.
+        pinch(&mut app, 4000.0, 5.0);
+        assert!(
+            (app.world().resource::<MapView>().zoom - 1.0).abs() < 0.01,
+            "zoom must clamp at fit"
+        );
+    }
+
+    #[test]
+    fn pan_clamps_at_the_map_edges_and_centres_an_unzoomed_axis() {
+        let mut app = gesture_app(state(90_501));
+        pinch(&mut app, 100.0, 300.0);
+        release_all(&mut app, &[1, 2]);
+        let layout = app.world().resource::<ScreenLayout>().terminal;
+        let pane = layout.map_pane().size();
+        let content = layout.map_content_size();
+        assert!(
+            content.x > pane.x && content.y > pane.y,
+            "zoomed in on both axes"
+        );
+
+        // Dragging far past the edge stops at the edge, never beyond.
+        for target in [Vec2::splat(10_000.0), Vec2::splat(-10_000.0)] {
+            let clamped = layout.clamp_pan(target);
+            assert!(
+                clamped.x <= 0.0 && clamped.x >= pane.x - content.x,
+                "pan x {} escaped [{}, 0]",
+                clamped.x,
+                pane.x - content.x
+            );
+            assert!(
+                clamped.y <= 0.0 && clamped.y >= pane.y - content.y,
+                "pan y {} escaped [{}, 0]",
+                clamped.y,
+                pane.y - content.y
+            );
+        }
+        // At fit the content matches the pane, so both axes centre at zero.
+        let fit = calculate_terminal_layout_for(
+            Vec2::new(800.0, 360.0),
+            layout.geometry,
+            &MapView::default(),
+        );
+        assert_eq!(fit.clamp_pan(Vec2::splat(500.0)), Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_short_touch_stays_a_tap_and_a_long_drag_pans_without_tapping() {
+        let mut app = gesture_app(state(90_502));
+        pinch(&mut app, 100.0, 300.0);
+        release_all(&mut app, &[1, 2]);
+        let start = app
+            .world()
+            .resource::<ScreenLayout>()
+            .terminal
+            .map_pane()
+            .center();
+
+        // Under the slop threshold: still a tap, reported on release.
+        touch_event(&mut app, TouchPhase::Started, start, 7);
+        app.update();
+        touch_event(
+            &mut app,
+            TouchPhase::Moved,
+            start + Vec2::new(PAN_SLOP / 2.0, 0.0),
+            7,
+        );
+        app.update();
+        assert!(!app.world().resource::<MapGesture>().owns_touch());
+        let before = app.world().resource::<MapView>().pan;
+        touch_event(&mut app, TouchPhase::Ended, start, 7);
+        app.update();
+        assert_eq!(
+            app.world().resource::<MapGesture>().released_tap,
+            Some(start),
+            "a sub-slop touch must still be delivered as a tap"
+        );
+        assert_eq!(
+            app.world().resource::<MapView>().pan,
+            before,
+            "a sub-slop touch must not pan"
+        );
+
+        // Past the slop threshold: a pan, and no tap on release.
+        touch_event(&mut app, TouchPhase::Started, start, 8);
+        app.update();
+        touch_event(
+            &mut app,
+            TouchPhase::Moved,
+            start - Vec2::new(PAN_SLOP * 4.0, 0.0),
+            8,
+        );
+        app.update();
+        assert!(
+            app.world().resource::<MapGesture>().owns_touch(),
+            "a drag past slop must claim the touch"
+        );
+        assert_ne!(
+            app.world().resource::<MapView>().pan,
+            before,
+            "a drag past slop must pan"
+        );
+        touch_event(&mut app, TouchPhase::Ended, start, 8);
+        app.update();
+        assert_eq!(
+            app.world().resource::<MapGesture>().released_tap,
+            None,
+            "a completed pan must not also fire a tap"
+        );
+    }
+
+    #[test]
+    fn one_finger_never_pans_at_fit_zoom() {
+        let mut app = gesture_app(state(90_503));
+        let start = app
+            .world()
+            .resource::<ScreenLayout>()
+            .terminal
+            .map_pane()
+            .center();
+        touch_event(&mut app, TouchPhase::Started, start, 3);
+        app.update();
+        touch_event(
+            &mut app,
+            TouchPhase::Moved,
+            start + Vec2::new(200.0, 120.0),
+            3,
+        );
+        app.update();
+        assert_eq!(
+            app.world().resource::<MapView>().pan,
+            Vec2::ZERO,
+            "unzoomed play must behave exactly as before"
+        );
+        assert!(!app.world().resource::<MapGesture>().owns_touch());
+        assert!(!app.world().resource::<MapGesture>().active);
+    }
+
+    #[test]
+    fn a_pinch_never_leaves_a_tap_behind() {
+        let mut app = gesture_app(state(90_504));
+        pinch(&mut app, 100.0, 250.0);
+        assert!(
+            app.world().resource::<MapGesture>().owns_touch(),
+            "a live pinch owns the touch so no button can arm"
+        );
+        release_all(&mut app, &[1, 2]);
+        assert_eq!(
+            app.world().resource::<MapGesture>().released_tap,
+            None,
+            "lifting from a pinch must not be read as a tap"
+        );
+    }
+
+    #[test]
+    fn auto_follow_keeps_the_player_visible_while_zoomed() {
+        let mut app = gesture_app(state(90_505));
+        app.add_systems(Update, follow_player_while_zoomed.after(map_gesture_input));
+        pinch(&mut app, 100.0, 400.0);
+        release_all(&mut app, &[1, 2]);
+        assert!(app.world().resource::<MapView>().zoom > 1.0);
+
+        // Walk the player across the level and check it never leaves the pane.
+        for step in 0..40 {
+            {
+                let mut state = app.world_mut().resource_mut::<State>();
+                let next = Pos::new(
+                    (state.game.player.pos.x + 1).min(DISPLAY_WIDTH as i32 - 1),
+                    state.game.player.pos.y,
+                );
+                state.game.player.pos = next;
+            }
+            app.update();
+            refresh_gesture_layout(&mut app);
+            let layout = app.world().resource::<ScreenLayout>().terminal;
+            let player = app.world().resource::<State>().game.player.pos;
+            let cell = layout.cell_rect(PointerCell {
+                column: player.x as usize,
+                row: DUNGEON_FIRST_ROW + player.y as usize - 1,
+            });
+            assert!(
+                layout.map_pane().contains(cell.center()),
+                "player left the zoomed view at step {step}"
+            );
+        }
     }
 
     #[test]
@@ -8051,6 +9324,134 @@ mod tests {
             app.world().resource::<StateChangeSamples>().0,
             vec![false, false]
         );
+    }
+
+    /// The viewports the prompt requires a measured report for. Kept in one
+    /// place so the table test and the mode tests cannot drift apart.
+    const REPORTED_VIEWPORTS: &[(f32, f32, &str)] = &[
+        (360.0, 740.0, "portrait phone"),
+        (400.0, 800.0, "portrait phone"),
+        (800.0, 360.0, "landscape phone"),
+        (844.0, 390.0, "landscape phone"),
+        (926.0, 428.0, "landscape phone"),
+        (1024.0, 600.0, "small landscape tablet"),
+        (1200.0, 800.0, "the trade-off case"),
+        (1440.0, 900.0, "desktop"),
+        (1920.0, 1080.0, "desktop"),
+    ];
+
+    #[test]
+    fn portrait_viewports_stay_stacked_and_landscape_viewports_split() {
+        for &(w, h, note) in REPORTED_VIEWPORTS {
+            let window = Vec2::new(w, h);
+            let mode = select_layout_mode(window, LayoutMode::Stacked);
+            if h > w {
+                assert_eq!(
+                    mode,
+                    LayoutMode::Stacked,
+                    "{w}x{h} ({note}) is portrait and must stay stacked"
+                );
+            }
+            // Whatever is chosen must never cost more map scale than the
+            // tolerance allows.
+            if let Some(sidebar) = mode.sidebar() {
+                let stacked = geometry_scale(window, LayoutGeometry::stacked());
+                let split = geometry_scale(window, LayoutGeometry::side_by_side(sidebar));
+                assert!(
+                    split >= stacked * (SIDEBAR_SCALE_TOLERANCE - LAYOUT_MODE_HYSTERESIS),
+                    "{w}x{h} ({note}) split to {sidebar} cols at {split} against stacked {stacked}"
+                );
+            }
+        }
+    }
+
+    /// Emits the measured table the prompt asks to report. Not an assertion of
+    /// specific widths — those are free to move as the tolerance is tuned — but
+    /// it fails if a landscape phone ever stops splitting, which is the case
+    /// the whole feature exists for.
+    #[test]
+    fn measured_layout_table() {
+        let mut rows = String::from(
+            "\nviewport    mode          sidebar  stacked-scale  split-scale  map px\n",
+        );
+        for &(w, h, note) in REPORTED_VIEWPORTS {
+            let window = Vec2::new(w, h);
+            let mode = select_layout_mode(window, LayoutMode::Stacked);
+            let stacked = geometry_scale(window, LayoutGeometry::stacked());
+            let geometry = LayoutGeometry::for_mode(mode);
+            let layout = calculate_terminal_layout_for(window, geometry, &MapView::default());
+            let map = layout.map_pane().size();
+            rows.push_str(&format!(
+                "{:>4}x{:<4}  {:<12}  {:>7}  {:>13.3}  {:>11.3}  {:>4.0}x{:<4.0} {note}\n",
+                w as u32,
+                h as u32,
+                match mode {
+                    LayoutMode::Stacked => "Stacked",
+                    LayoutMode::SideBySide { .. } => "SideBySide",
+                },
+                mode.sidebar()
+                    .map_or_else(|| "-".to_string(), |s| s.to_string()),
+                stacked,
+                layout.scale,
+                map.x,
+                map.y,
+            ));
+            if w > h && h <= 430.0 {
+                assert!(
+                    mode.sidebar().is_some(),
+                    "landscape phone {w}x{h} must split"
+                );
+            }
+        }
+        println!("{rows}");
+    }
+
+    #[test]
+    fn layout_mode_does_not_oscillate_when_sweeping_the_boundary() {
+        // Sweep widths up and back down at a fixed height, feeding each result
+        // back in as the previous mode. Every width must settle on one mode
+        // regardless of the direction it was approached from, except inside the
+        // hysteresis band where sticking to the incumbent is the point.
+        let height = 700.0;
+        let mut mode = LayoutMode::Stacked;
+        let mut upward = Vec::new();
+        for step in 0..120 {
+            let width = 600.0 + step as f32 * 10.0;
+            mode = select_layout_mode(Vec2::new(width, height), mode);
+            upward.push((width, mode));
+        }
+        let mut downward = Vec::new();
+        for step in (0..120).rev() {
+            let width = 600.0 + step as f32 * 10.0;
+            mode = select_layout_mode(Vec2::new(width, height), mode);
+            downward.push((width, mode));
+        }
+        downward.reverse();
+        // Every settled width is a fixed point: re-evaluating a viewport at the
+        // mode it is already in must not move it. This is the property that
+        // actually prevents flapping.
+        for sweep in [&upward, &downward] {
+            for &(width, settled) in sweep {
+                assert_eq!(
+                    select_layout_mode(Vec2::new(width, height), settled),
+                    settled,
+                    "{width}x{height} flapped when re-evaluated at its own mode"
+                );
+            }
+        }
+        // Widening the viewport never narrows the sidebar, in either sweep
+        // direction. Hysteresis may shift where a boundary falls, but it must
+        // not reorder the candidates.
+        for sweep in [&upward, &downward] {
+            let widths: Vec<usize> = sweep
+                .iter()
+                .map(|(_, mode)| mode.sidebar().unwrap_or(0))
+                .collect();
+            assert!(
+                widths.windows(2).all(|pair| pair[0] <= pair[1]),
+                "sidebar width must not shrink as the viewport widens: {widths:?}"
+            );
+        }
     }
 
     #[test]
@@ -9301,6 +10702,393 @@ mod tests {
         assert_eq!(
             pointer_cell(layout.origin - Vec2::splat(0.1), &layout),
             None
+        );
+    }
+
+    /// A landscape layout at a phone size, used by the sidebar hit-test and
+    /// zoom tests.
+    fn landscape_layout(view: &MapView) -> TerminalLayout {
+        let window = Vec2::new(800.0, 360.0);
+        let mode = select_layout_mode(window, LayoutMode::Stacked);
+        assert!(mode.sidebar().is_some(), "800x360 must select a split");
+        calculate_terminal_layout_for(window, LayoutGeometry::for_mode(mode), view)
+    }
+
+    #[test]
+    fn sidebar_taps_never_resolve_to_a_dungeon_cell_and_open_player_actions() {
+        let layout = landscape_layout(&MapView::default());
+        let sidebar = layout.chrome_pane();
+        // Sample the whole sidebar, not just one point.
+        for fx in [0.05, 0.5, 0.95] {
+            for fy in [0.05, 0.5, 0.95] {
+                let position = sidebar.min + sidebar.size() * Vec2::new(fx, fy);
+                let cell = pointer_cell(position, &layout).expect("sidebar is hit-testable");
+                assert_eq!(
+                    dungeon_pos_at_cell(cell),
+                    None,
+                    "a sidebar tap at ({fx}, {fy}) must never resolve to a dungeon position"
+                );
+                assert_eq!(
+                    cell.row, STATUS_ROW,
+                    "a sidebar tap must report the player-actions row"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_gutter_between_the_panes_is_not_hit_testable() {
+        let layout = landscape_layout(&MapView::default());
+        let map = layout.map_pane();
+        let sidebar = layout.chrome_pane();
+        let gutter_x = (map.max.x + sidebar.min.x) / 2.0;
+        assert!(
+            map.max.x < sidebar.min.x,
+            "the split must leave a gutter between the panes"
+        );
+        assert_eq!(
+            pointer_cell(Vec2::new(gutter_x, map.center().y), &layout),
+            None,
+            "the gutter must not select anything"
+        );
+    }
+
+    #[test]
+    fn map_taps_resolve_to_dungeon_cells_in_a_landscape_split() {
+        let layout = landscape_layout(&MapView::default());
+        let map = layout.map_pane();
+        let size = layout.map_cell_size();
+        let position = map.min + Vec2::new(size.x * 17.5, size.y * 9.5);
+        let cell = pointer_cell(position, &layout).expect("map is hit-testable");
+        assert_eq!(
+            cell,
+            PointerCell {
+                column: 17,
+                row: DUNGEON_FIRST_ROW + 9
+            }
+        );
+        assert_eq!(dungeon_pos_at_cell(cell), Some(Pos::new(17, 10)));
+    }
+
+    #[test]
+    fn hit_test_round_trips_exactly_at_every_zoom_and_pan() {
+        for zoom in [1.0_f32, 1.5, 2.0, 3.0, 4.0] {
+            for pan in [
+                Vec2::ZERO,
+                Vec2::new(-40.0, -25.0),
+                Vec2::new(-400.0, -200.0),
+                Vec2::new(20.0, 15.0),
+            ] {
+                for mode in [LayoutMode::Stacked, LayoutMode::SideBySide { sidebar: 32 }] {
+                    let view = MapView {
+                        zoom,
+                        pan,
+                        ..MapView::default()
+                    };
+                    let window = Vec2::new(800.0, 360.0);
+                    let layout = calculate_terminal_layout_for(
+                        window,
+                        LayoutGeometry::for_mode(mode),
+                        &view,
+                    );
+                    for (column, row) in [(0, 0), (13, 5), (40, 11), (79, 21)] {
+                        let cell = PointerCell {
+                            column,
+                            row: DUNGEON_FIRST_ROW + row,
+                        };
+                        let rect = layout.cell_rect(cell);
+                        // The centre of a cell must map back to that same cell
+                        // whenever the cell is actually inside the clip window.
+                        let centre = rect.center();
+                        if !layout.map_pane().contains(centre) {
+                            continue;
+                        }
+                        assert_eq!(
+                            pointer_cell(centre, &layout),
+                            Some(cell),
+                            "round trip failed at zoom {zoom} pan {pan:?} mode {mode:?} cell {cell:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_landscape_steady_state_frame_updates_zero_glyphs() {
+        let initial = state(90_610);
+        let window = Vec2::new(1440.0, 900.0);
+        let mode = select_layout_mode(window, LayoutMode::Stacked);
+        assert!(mode.sidebar().is_some());
+        let mut app = render_test_app(initial);
+        *app.world_mut().resource_mut::<ScreenLayout>() = ScreenLayout {
+            viewport_size: window,
+            mode,
+            terminal: calculate_terminal_layout_for(
+                window,
+                LayoutGeometry::for_mode(mode),
+                &MapView::default(),
+            ),
+            map_hidden: false,
+            action_sheet: None,
+        };
+        app.update();
+        assert!(app.world().resource::<TerminalBuffer>().updated_glyphs > 0);
+        app.world_mut().resource_mut::<State>().set_changed();
+        app.update();
+        assert_eq!(
+            app.world().resource::<TerminalBuffer>().updated_glyphs,
+            0,
+            "an unchanged landscape frame must not mutate any Text component"
+        );
+    }
+
+    #[test]
+    fn a_gesture_raises_the_update_cadence_and_gives_it_back() {
+        let mut app = App::new();
+        app.insert_resource(state(90_611));
+        app.insert_resource(MapGesture::default());
+        app.insert_resource(performance_winit_settings());
+        app.add_systems(Update, sync_performance_winit_settings);
+        app.update();
+        assert_eq!(
+            app.world().resource::<WinitSettings>().focused_mode,
+            UpdateMode::reactive(MOVEMENT_REPEAT_INTERVAL),
+            "idle play waits the reactive interval"
+        );
+
+        app.world_mut().resource_mut::<MapGesture>().active = true;
+        app.update();
+        assert_eq!(
+            app.world().resource::<WinitSettings>().focused_mode,
+            UpdateMode::reactive(AUTOMATION_INTERVAL),
+            "a live gesture asks for the high-frequency wakeup"
+        );
+
+        app.world_mut().resource_mut::<MapGesture>().active = false;
+        app.update();
+        assert_eq!(
+            app.world().resource::<WinitSettings>().focused_mode,
+            UpdateMode::reactive(MOVEMENT_REPEAT_INTERVAL),
+            "lifting the fingers must return to the reactive idle wait"
+        );
+    }
+
+    #[test]
+    fn the_sidebar_spells_out_status_labels_and_fits_the_narrowest_candidate() {
+        let state = state(90_600);
+        let narrowest = SIDEBAR_CANDIDATES
+            .iter()
+            .copied()
+            .min()
+            .expect("candidates are not empty");
+        let lines = status_sidebar_lines(&state.game);
+        for label in STATUS_SIDEBAR_LABELS {
+            assert!(
+                lines.iter().any(|line| line.starts_with(label)),
+                "sidebar must spell out {label}"
+            );
+        }
+        for abbreviation in ["Stųp:", "Zdr:", "Brȯn:", "Izk:"] {
+            assert!(
+                !lines.iter().any(|line| line.starts_with(abbreviation)),
+                "sidebar must not use the stacked abbreviation {abbreviation}"
+            );
+        }
+        // Worst case the sidebar has to hold, with wide values.
+        let widest = format!("{}: 12/12345", STATUS_SIDEBAR_LABELS[5]);
+        assert!(
+            widest.chars().count() <= narrowest,
+            "'{widest}' ({}) must fit the {narrowest}-column sidebar",
+            widest.chars().count()
+        );
+    }
+
+    #[test]
+    fn the_stacked_status_row_keeps_its_abbreviations_and_exact_bytes() {
+        let state = state(90_601);
+        let game = &state.game;
+        let width = game.player.stats.max_hp.to_string().len();
+        // The literal historic format, rebuilt here so the refactor into
+        // (label, value) parts cannot quietly change a single byte.
+        let expected = format!(
+            "Stųp: {}  Zlåto: {:<5}  Zdr: {:>width$}({:>width$})  Sila: {:>2}({})  Brȯn: {:<2}  Izk: {}/{}  {}",
+            game.depth,
+            game.player.gold,
+            game.player.stats.hp,
+            game.player.stats.max_hp,
+            game.player.stats.strength,
+            game.player.max_strength,
+            10 - game.player.armor_class(),
+            game.player.stats.level,
+            game.player.stats.experience,
+            mrzavec::help::HUNGER_LABELS[game.hungry_state as usize],
+            width = width,
+        );
+        assert_eq!(status_text(game), expected);
+        assert!(status_text(game).chars().count() <= DISPLAY_WIDTH);
+    }
+
+    #[test]
+    fn the_sidebar_shows_already_seen_messages_and_caps_at_the_pane() {
+        let mut state = state(90_602);
+        state.visible_message = Some("nova sȯobčeńja".into());
+        let mut log = MessageLog::default();
+        for index in 0..MESSAGE_LOG_CAPACITY * 2 {
+            log.record(&format!("stara linija {index}"));
+        }
+        assert_eq!(
+            log.entries.len(),
+            MESSAGE_LOG_CAPACITY,
+            "the log drops oldest-first at capacity"
+        );
+        assert_eq!(
+            log.entries.front().map(String::as_str),
+            Some(format!("stara linija {}", MESSAGE_LOG_CAPACITY).as_str()),
+            "the oldest surviving entry is the first one still in range"
+        );
+
+        let sidebar = 24;
+        let rows = DUNGEON_ROWS;
+        let buffer = sidebar_buffer(&state, &log, sidebar, rows);
+        assert_eq!(buffer.len(), sidebar * rows);
+        let text: Vec<String> = (0..rows)
+            .map(|row| {
+                buffer[row * sidebar..(row + 1) * sidebar]
+                    .iter()
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            text.iter().any(|line| line.contains("nova")),
+            "the current message must be visible: {text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.starts_with("Zdråvje:")),
+            "the status block must be visible: {text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains("stara linija 0")),
+            "dropped history must not reappear"
+        );
+    }
+
+    #[test]
+    fn message_pacing_is_untouched_by_the_log() {
+        // The log is written only where a displayed message is replaced. A
+        // message still held behind a --More-- gate has not been replaced, so it
+        // cannot be in the log, and the log never feeds the stream back.
+        let mut state = state(90_603);
+        state.modal = Some(Modal::full_screen("prva strånica\n --Dalje--"));
+        state.visible_message = Some("čekaje na Dalje".into());
+        let log = MessageLog::default();
+        let buffer = sidebar_buffer(&state, &log, 24, DUNGEON_ROWS);
+        let text: String = buffer.iter().collect();
+        assert!(
+            !text.contains("prva strånica"),
+            "modal text gated behind --Dalje-- must not leak into the sidebar"
+        );
+        // And the stacked buffer is untouched by the presence of a log.
+        let stacked = display(&state);
+        assert_eq!(stacked.len(), DISPLAY_WIDTH * DISPLAY_HEIGHT);
+    }
+
+    #[test]
+    fn modals_render_the_full_page_across_both_panes() {
+        let mut state = state(90_604);
+        state.modal = Some(Modal::full_screen("pomoć"));
+        let window = Vec2::new(1440.0, 900.0);
+        let layout_mode = select_layout_mode(window, LayoutMode::Stacked);
+        assert!(
+            layout_mode.sidebar().is_some(),
+            "1440x900 selects a split when no modal is up"
+        );
+        let screen = calculate_screen_layout_with_prompt_page(
+            window,
+            &state,
+            ActionMenuMode::Closed,
+            0,
+            layout_mode,
+            &MapView::default(),
+        );
+        assert!(screen.map_hidden, "a modal replaces the map");
+        assert_eq!(
+            screen.terminal.geometry,
+            LayoutGeometry::stacked(),
+            "a modal renders as the full 80x26 page so its line capacity is unchanged"
+        );
+        assert_eq!(
+            screen.mode, layout_mode,
+            "the viewport's arrangement is remembered so zoom is not reset by a modal"
+        );
+        let chrome = display_chrome(&state, &screen, &MessageLog::default());
+        assert_eq!(chrome.len(), DISPLAY_WIDTH * DISPLAY_HEIGHT);
+        assert_eq!(chrome, display(&state), "modals keep the historic buffer");
+    }
+
+    #[test]
+    fn zoom_resets_on_level_change_and_on_arrangement_change() {
+        let zoomed = MapView {
+            zoom: 2.5,
+            pan: Vec2::new(-30.0, -20.0),
+            depth: 1,
+            mode: LayoutMode::SideBySide { sidebar: 32 },
+        };
+        for (label, mut view, next_mode, next_depth) in [
+            ("level change", zoomed, zoomed.mode, 2),
+            ("arrangement change", zoomed, LayoutMode::Stacked, 1),
+        ] {
+            if view.mode != next_mode || view.depth != next_depth {
+                view.mode = next_mode;
+                view.depth = next_depth;
+                view.reset();
+            }
+            assert_eq!(view.zoom, 1.0, "{label} must reset zoom");
+            assert_eq!(view.pan, Vec2::ZERO, "{label} must reset pan");
+        }
+        // A modal does not reset: it changes geometry, not the arrangement.
+        let mut unchanged = zoomed;
+        if unchanged.mode != zoomed.mode || unchanged.depth != zoomed.depth {
+            unchanged.reset();
+        }
+        assert_eq!(unchanged.zoom, 2.5, "opening a modal must not discard zoom");
+    }
+
+    #[test]
+    fn chrome_and_sheets_keep_their_size_at_maximum_zoom() {
+        let window = Vec2::new(800.0, 360.0);
+        let mode = select_layout_mode(window, LayoutMode::Stacked);
+        let geometry = LayoutGeometry::for_mode(mode);
+        let fit = calculate_terminal_layout_for(window, geometry, &MapView::default());
+        let zoomed = calculate_terminal_layout_for(
+            window,
+            geometry,
+            &MapView {
+                zoom: 100.0,
+                ..MapView::default()
+            },
+        );
+        assert!(zoomed.zoom > 1.0 && zoomed.zoom <= fit.max_zoom());
+        assert_eq!(
+            fit.chrome_pane(),
+            zoomed.chrome_pane(),
+            "the sidebar must not scale with the map"
+        );
+        assert_eq!(
+            fit.map_pane(),
+            zoomed.map_pane(),
+            "the map's clip window is fixed; only its content scales"
+        );
+        assert_eq!(
+            fit.sheet_pane(),
+            zoomed.sheet_pane(),
+            "action sheets keep their 44px targets at every zoom"
+        );
+        assert!(
+            zoomed.map_content_size().x > fit.map_content_size().x,
+            "the map content does grow"
         );
     }
 

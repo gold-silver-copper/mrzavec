@@ -886,6 +886,12 @@ fn reg(lemma: &str) -> Option<Lex> {
             lex("stańje", Neuter, Inanimate),
             lex("skala", Feminine, Inanimate),
             lex("shrånjeńje", Neuter, Inanimate),
+            // landscape status sidebar: the full words the stacked row
+            // abbreviates as Zdr / Izk (LANDSCAPE_LAYOUT_PROMPT.md §4)
+            lex("zdråvje", Neuter, Inanimate),
+            lex("izkušeńje", Neuter, Inanimate),
+            // pointer help: pinch-to-zoom and drag-to-pan
+            lex("pŕst", Masculine, Inanimate),
             // gerund nominalizations (systematic neuter -ńje, not separate
             // dictionary headwords; declined like any -je neuter)
             lex("opoznańje", Neuter, Inanimate),
@@ -1568,6 +1574,18 @@ mod corpus {
         out.push_str(".\n");
         out.push_str(&speak(crate::help::ACTIONS_LABEL));
         out.push_str(".\n");
+        // Landscape status sidebar: the spelled-out labels and the hunger
+        // states, so the gate verifies the words the sidebar actually prints.
+        for label in crate::help::STATUS_SIDEBAR_LABELS {
+            out.push_str(label);
+            out.push_str(".\n");
+        }
+        for label in crate::help::HUNGER_LABELS {
+            if !label.is_empty() {
+                out.push_str(label);
+                out.push_str(".\n");
+            }
+        }
         std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).ok();
         std::fs::write(
             concat!(env!("CARGO_MANIFEST_DIR"), "/target/lang-corpus.txt"),

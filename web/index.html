@@ -27,6 +27,16 @@
         margin: 0 auto;
       }
 
+      /* The landscape split needs 80 map columns + a gutter + a 32-column
+         sidebar = 1356 logical px to render at full scale. Below that the game
+         keeps Rogue's stacked layout, so only the frame widens here; the prose
+         column stays at its original measure. */
+      .game-shell {
+        width: min(100%, 1360px);
+        min-width: 0;
+        margin: 0 auto;
+      }
+
       .game-frame {
         position: relative;
         width: 100%;
@@ -142,7 +152,7 @@
     </style>
   </head>
   <body>
-    <main>
+    <div class="game-shell">
       <div class="game-frame">
         <canvas
           id="mrzavec"
@@ -151,6 +161,8 @@
           aria-label="Igra Mŕzavec"
         ></canvas>
       </div>
+    </div>
+    <main>
       <p id="status">Igra načinaje sę…</p>
 
       <section class="touch-guide" aria-labelledby="touch-heading">
@@ -194,6 +206,10 @@
             <span class="action">Idti tamo</span> ili
             <span class="action">Izslědovati tamo</span>. Ne trěba dotykati
             dvukråtno.
+          </li>
+          <li>
+            <strong>Uveličeńje.</strong> S pŕstami uveličiš kartų. Dvigaješ
+            uveličenų kartų pŕstom.
           </li>
           <li>
             <strong>Avtomatično.</strong> Avtomatično ideš jedino po znanoj
