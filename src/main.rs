@@ -9124,6 +9124,14 @@ mod tests {
         }
         let visible = visible.split_whitespace().collect::<Vec<_>>().join(" ");
         let source = html.split_whitespace().collect::<Vec<_>>().join(" ");
+        let commands_label = speak(COMMANDS_LABEL);
+        let explore_entry = help_entry('x').expect("auto-explore is a printable help entry");
+        let explore_action_label = speak(
+            explore_entry
+                .action_label
+                .expect("auto-explore has a pointer label"),
+        );
+        let explore_description = speak(explore_entry.description).trim().to_owned();
 
         assert!(visible.contains(&speak(POINTER_HELP_HEADING)));
         for line in POINTER_HELP_LINES {
@@ -9135,11 +9143,14 @@ mod tests {
         }
         assert!(visible.contains(TRAVEL_ACTION_LABEL));
         assert!(visible.contains(EXPLORE_TOWARD_ACTION_LABEL));
-        assert!(visible.contains("Komandy… pokaže vse komandy."));
+        assert!(visible.contains(&format!("{commands_label} pokaže vse komandy.")));
+        assert!(visible.contains(&format!("V možnosťah @ izbiraj {explore_action_label}.")));
         assert!(visible.contains("Ne trěba dotykati dvukråtno."));
         assert!(visible.contains("Kråtky spis komand"));
-        assert!(html.contains("Pȯlny spis: ? ili Komandy…."));
-        assert!(source.contains("<td><kbd>x</kbd></td> <td>izslědovati</td>"));
+        assert!(html.contains(&format!("Pȯlny spis: ? ili {commands_label}.")));
+        assert!(source.contains(&format!(
+            "<td><kbd>x</kbd></td> <td>{explore_description}</td>"
+        )));
         assert!(!html.contains("Spis komand jest poniž igry."));
         assert!(!html.contains("touch-command-bar"));
         assert!(!html.contains("persistent command"));
@@ -10235,11 +10246,20 @@ mod tests {
             .position(|line| *line == command_heading)
             .expect("help has a command-list heading")
             + 1;
+        let commands_label = speak(COMMANDS_LABEL);
+        let explore_entry = help_entry('x').expect("auto-explore is a printable help entry");
+        let explore_action_label = speak(
+            explore_entry
+                .action_label
+                .expect("auto-explore has a pointer label"),
+        );
 
         assert_eq!(lines[0], format!("-- {} --", speak(POINTER_HELP_HEADING)));
         for line in POINTER_HELP_LINES {
             assert!(full.contains(&speak(line)));
         }
+        assert!(full.contains(&format!("{commands_label} pokaže vse komandy.")));
+        assert!(full.contains(&format!("V možnosťah @ izbiraj {explore_action_label}.")));
         assert_eq!(lines[command_start..], expected);
         assert_eq!(expected.len(), 50);
         assert!(
