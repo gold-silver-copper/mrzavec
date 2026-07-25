@@ -81,13 +81,32 @@
         margin: 1.75rem 0 0.5rem;
       }
 
-      section ul {
+      section ul,
+      section ol {
         margin: 0.75rem 0;
         padding-left: 1.4rem;
       }
 
       section li {
         margin: 0.35rem 0;
+      }
+
+      .touch-guide {
+        margin-top: 1.25rem;
+        padding: 1rem;
+        border: 1px solid #383832;
+        border-radius: 8px;
+        background: #171714;
+      }
+
+      .touch-guide li {
+        margin: 0.75rem 0;
+      }
+
+      .action {
+        color: #eeeece;
+        font-family: ui-monospace, "SF Mono", Menlo, monospace;
+        font-weight: 650;
       }
 
       .commands {
@@ -134,6 +153,58 @@
       </div>
       <p id="status">Igra načinaje sę…</p>
 
+      <section class="touch-guide" aria-labelledby="touch-heading">
+        <h2 id="touch-heading">Igra bez tipkovnice</h2>
+        <p>
+          Možno igrati bez tipkovnice: dotyči ekran ili koristaj myš.
+        </p>
+        <ol>
+          <li>
+            <strong><span class="action">@</span> ili status.</strong>
+            Dotyči @ ili status za možnosti. <kbd>x</kbd>: izslěduješ
+            avtomatično. V možnosťah @ izbiraj
+            <span class="action">izslědovati</span>.
+          </li>
+          <li>
+            <strong>Karta.</strong> Dotyči kartų za možnosti pozicije.
+            Dotyči jedin råz za možnosti, ne za idti. Izbrana pozicija jest
+            označena. Spis pokaže prigodne možnosti i ne odkryvaje tajny.
+            Kȯgda igra prosi směr, dotyči kartų.
+          </li>
+          <li>
+            <strong>Možnosti.</strong> Izbiraj možnosť; vlåči vně i pusti:
+            možnosť ne jest izbrana. Dotyči vně, da zatvoriš spis;
+            <span class="action">Escape</span>: vråtiš sę ili zatvoriš spis.
+            Dotyči pokazanų knopkų za prědmet ili směr. Dotyči pokazanų knopkų
+            za potvŕđeńje ili nastavjeńje. Dotyči
+            <span class="action">←</span> za nazad;
+            <span class="action">Dalje →</span> za slědujųćų strånicų.
+            <span class="action">Komandy…</span> pokaže vse komandy.
+          </li>
+          <li>
+            <strong>Idti i izslědovati.</strong>
+            <span class="action">Idti tamo</span>: ideš do znanoj pozicije.
+            <span class="action">Izslědovati tamo</span>: ideš k neznajemoj
+            poziciji. Igra ide toliko blizko k neznajemoj poziciji, koliko
+            možno.
+          </li>
+          <li>
+            <strong>Myš.</strong> S myšjų dotyči kartų dvukråtno za idti ili
+            izslědovati. Bez myši izbiraj
+            <span class="action">Idti tamo</span> ili
+            <span class="action">Izslědovati tamo</span>. Ne trěba dotykati
+            dvukråtno.
+          </li>
+          <li>
+            <strong>Avtomatično.</strong> Avtomatično ideš jedino po znanoj
+            bezopasnoj kartě. Izběgaješ znane pasti. Prěstavaješ pri novoj
+            komandě, opasnosti, odkryťju ili sȯobčeńju. Prěstavaješ takože pri
+            škodě ili novom stųpeni. Prěstavaješ takože, kȯgda igra čekaje
+            izbor ili ne može idti dalje.
+          </li>
+        </ol>
+      </section>
+
       <section>
         <h2>Čto jest Rogue?</h2>
         <p>
@@ -172,7 +243,7 @@
           <li>Smŕť jest konečna — igra ne znaje vtorogo pokušeńja.</li>
         </ul>
 
-        <h3>Komandy</h3>
+        <h3>Kråtky spis komand</h3>
         <table class="commands">
           <tbody>
             <tr>
@@ -192,6 +263,10 @@
             <tr>
               <td><kbd>s</kbd></td>
               <td>iskati pasť / tajne dvėri</td>
+            </tr>
+            <tr>
+              <td><kbd>x</kbd></td>
+              <td>izslědovati</td>
             </tr>
             <tr>
               <td><kbd>.</kbd></td>
@@ -286,7 +361,8 @@
       try {
         await init({ module_or_path: `./pkg/mrzavec_bg.wasm?v=${build}` });
         canvas.focus();
-        status.textContent = "Igra načęla sę. Spis komand jest poniž igry.";
+        status.textContent =
+          "Igra načęla sę. Pomoć jest poniž. Pȯlny spis: ? ili Komandy….";
       } catch (error) {
         status.textContent = `Igra ne načęla sę: ${error}`;
         throw error;

@@ -796,6 +796,9 @@ fn reg(lemma: &str) -> Option<Lex> {
             lex("oblåk", Masculine, Inanimate),
             lex("zvųk", Masculine, Inanimate),
             lex("karta", Feminine, Inanimate),
+            lex("ekran", Masculine, Inanimate),
+            lex("tipkovnica", Feminine, Inanimate),
+            lex("myš", Feminine, Animate),
             lex("parola", Feminine, Inanimate),
             lex("čarovnik", Masculine, Animate),
             lex("čar", Masculine, Inanimate),
@@ -814,6 +817,17 @@ fn reg(lemma: &str) -> Option<Lex> {
             lex("opcija", Feminine, Inanimate),
             lex("možnosť", Feminine, Inanimate),
             lex("komanda", Feminine, Inanimate),
+            lex("spis", Masculine, Inanimate),
+            lex("knopka", Feminine, Inanimate),
+            lex("cělj", Feminine, Inanimate),
+            lex("opasnosť", Feminine, Inanimate),
+            lex("odkryťje", Neuter, Inanimate),
+            lex("škoda", Feminine, Inanimate),
+            lex("tajna", Feminine, Inanimate),
+            lex("potvŕđeńje", Neuter, Inanimate),
+            lex("nastavjeńje", Neuter, Inanimate),
+            lex("strånica", Feminine, Inanimate),
+            lex("izbor", Masculine, Inanimate),
             lex("verzija", Feminine, Inanimate),
             lex("režim", Masculine, Inanimate),
             lex("igra", Feminine, Inanimate),
@@ -825,6 +839,7 @@ fn reg(lemma: &str) -> Option<Lex> {
             lex("pohibel", Feminine, Inanimate),
             lex("prědmet", Masculine, Inanimate),
             lex("stråna", Feminine, Inanimate),
+            lex("směr", Masculine, Inanimate),
             lex("grob", Masculine, Inanimate),
             lex("denj", Masculine, Inanimate),
             lex("svět", Masculine, Inanimate),
@@ -1446,6 +1461,30 @@ mod corpus {
     use interslavic::Case::*;
     use interslavic::Number::{Plural, Singular};
 
+    fn append_pointer_help_corpus(out: &mut String) {
+        out.push_str(&speak(crate::help::POINTER_HELP_HEADING));
+        out.push_str(".\n");
+        for line in crate::help::POINTER_HELP_LINES {
+            let line = speak(line).replace("x:", "");
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push_str(&speak(crate::help::HELP_COMMANDS_HEADING));
+        out.push_str(".\n");
+    }
+
+    #[test]
+    fn pointer_help_templates_are_in_the_language_gate_fragment() {
+        let mut out = String::new();
+        append_pointer_help_corpus(&mut out);
+
+        assert!(out.contains(&speak(crate::help::POINTER_HELP_HEADING)));
+        for line in crate::help::POINTER_HELP_LINES {
+            assert!(out.contains(&speak(line).replace("x:", "")));
+        }
+        assert!(!out.contains(['⟨', '⟩']));
+    }
+
     #[test]
     fn write_gate_corpus() {
         let mut out = String::new();
@@ -1504,6 +1543,7 @@ mod corpus {
         out.push('\n');
         // The `?` help screen: every entry template, rendered like the game
         // does, minus key labels and the non-language placeholders.
+        append_pointer_help_corpus(&mut out);
         for entry in crate::help::HELP_ENTRIES {
             let mut line = speak(entry.description);
             for skip in ["<dir>", "<SHIFT>", "<CTRL>", "^["] {

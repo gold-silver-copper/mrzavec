@@ -6,9 +6,17 @@ use interslavic::{
     Animacy::*, Case::*, Gender::*, Number::*, Person, PronounStyle, Tense, adj, l_participle,
     noun_with, personal_pronoun, verb,
 };
+use mrzavec::help::{HELP_COMMANDS_HEADING, POINTER_HELP_HEADING, POINTER_HELP_LINES};
 use mrzavec::lang::speak;
 
 fn main() {
+    println!("== pointer help renderings ==");
+    println!("{}", speak(POINTER_HELP_HEADING));
+    for template in POINTER_HELP_LINES {
+        println!("{}", speak(template));
+    }
+    println!("{}", speak(HELP_COMMANDS_HEADING));
+
     println!("== help renderings (verbatim HELP_ENTRIES templates) ==");
     for (key, template) in [
         ("s", "iskati pasť/⟨a:tajny:dvėri:nom:pl⟩ ⟨n:dvėri:nom:pl⟩"),
