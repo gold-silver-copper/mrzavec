@@ -396,28 +396,85 @@ pub struct Game {
     fight_kamikaze: bool,
     #[serde(skip)]
     fight_safety_max_hit: i32,
-    /// Pointer travel is an ephemeral input gesture. Saving or restoring a
-    /// game must never resume unattended movement.
+    /// Automatic travel is ephemeral input state. Saving or restoring a game
+    /// must never resume unattended movement.
     #[serde(skip)]
-    travel_target: Option<Pos>,
+    automation: Option<AutomationState>,
     /// A monotonic-within-step damage signal keeps same-turn healing from
-    /// hiding an interruption. It is cleared whenever pointer travel stops.
+    /// hiding an interruption. It is cleared whenever automation stops.
     #[serde(skip)]
-    travel_damage_seen: bool,
+    automation_damage_seen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TravelMode {
+    Destination(Pos),
+    Explore,
+    ExploreToward(Pos),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AutomationState {
+    mode: TravelMode,
+    subtarget: Option<Pos>,
+    finishing_closest: bool,
+    knowledge_count: usize,
+    message_serial: u64,
+    exhausted_frontiers: HashSet<Pos>,
+    observed_interests: HashSet<VisibleInterest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum VisibleInterest {
+    Monster(u64),
+    Object(u64),
+    Stairs,
+    Trap(Pos),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct TravelSnapshot {
     depth: u32,
     hp: i32,
+    blind: bool,
+    confused: bool,
     held_turns: u32,
     asleep_turns: u32,
+    message_serial: u64,
     visible_monsters: HashSet<u64>,
+}
+
+#[derive(Debug)]
+struct KnownGraph {
+    parent: HashMap<Pos, Pos>,
+    distance: HashMap<Pos, usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExplorationCompletion {
+    TargetReached,
+    CannotGetCloser,
+    NoFrontier,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExplorationPlan {
+    Move {
+        next: Pos,
+        subtarget: Pos,
+        finishing_closest: bool,
+    },
+    Complete(ExplorationCompletion),
+}
+
+fn chebyshev_distance(a: Pos, b: Pos) -> i32 {
+    (a.x - b.x).abs().max((a.y - b.y).abs())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PointerTileView {
     pub in_bounds: bool,
+    pub known: bool,
     pub displayed_glyph: char,
     pub known_passable: bool,
     pub visible_monster: bool,
@@ -484,8 +541,8 @@ impl Game {
             fight_target: None,
             fight_kamikaze: false,
             fight_safety_max_hit: 0,
-            travel_target: None,
-            travel_damage_seen: false,
+            automation: None,
+            automation_damage_seen: false,
         };
         g.init_inventory(starting_arrows);
         g.build_current_level();
@@ -813,34 +870,132 @@ impl Game {
         monster
     }
 
-    /// Begin pointer travel toward a remembered dungeon tile. The destination
+    /// Begin exact travel toward a remembered dungeon tile. The destination
     /// and every intermediate tile must already be known to the player; the
     /// route never consults unseen terrain.
     pub fn start_travel(&mut self, destination: Pos) -> bool {
         if !self.can_travel_to(destination) {
-            self.travel_target = None;
+            self.cancel_travel();
             return false;
         }
-        self.travel_target = Some(destination);
-        self.travel_damage_seen = false;
+        self.automation = Some(AutomationState {
+            mode: TravelMode::Destination(destination),
+            subtarget: Some(destination),
+            finishing_closest: false,
+            knowledge_count: self.known_cell_count(),
+            message_serial: self.message_serial,
+            exhausted_frontiers: HashSet::new(),
+            observed_interests: HashSet::new(),
+        });
+        self.automation_damage_seen = false;
         true
     }
 
     pub fn cancel_travel(&mut self) {
-        self.travel_target = None;
-        self.travel_damage_seen = false;
+        self.automation = None;
+        self.automation_damage_seen = false;
     }
 
     pub fn is_traveling(&self) -> bool {
-        self.travel_target.is_some()
+        self.automation.is_some()
     }
 
-    /// Return whether pointer travel can currently begin without exposing any
+    pub fn travel_mode(&self) -> Option<TravelMode> {
+        self.automation.as_ref().map(|automation| automation.mode)
+    }
+
+    pub fn is_auto_exploring(&self) -> bool {
+        matches!(
+            self.travel_mode(),
+            Some(TravelMode::Explore | TravelMode::ExploreToward(_))
+        )
+    }
+
+    /// Return whether exact travel can currently begin without exposing any
     /// dungeon knowledge that is not already visible or remembered.
     pub fn can_travel_to(&self, destination: Pos) -> bool {
         self.end == EndState::Playing
             && destination != self.player.pos
             && self.travel_first_step(destination).is_some()
+    }
+
+    pub fn can_auto_explore(&self) -> bool {
+        self.can_start_exploration(TravelMode::Explore)
+    }
+
+    pub fn can_auto_explore_toward(&self, target: Pos) -> bool {
+        crate::map::Map::in_bounds(target)
+            && self.can_start_exploration(TravelMode::ExploreToward(target))
+    }
+
+    pub fn start_auto_explore(&mut self) -> bool {
+        self.start_exploration(TravelMode::Explore)
+    }
+
+    pub fn start_auto_explore_toward(&mut self, target: Pos) -> bool {
+        if !crate::map::Map::in_bounds(target) {
+            self.cancel_travel();
+            return false;
+        }
+        self.start_exploration(TravelMode::ExploreToward(target))
+    }
+
+    fn can_start_exploration(&self, mode: TravelMode) -> bool {
+        self.exploration_start_is_safe()
+            && matches!(
+                self.exploration_plan(mode, &HashSet::new()),
+                ExplorationPlan::Move { .. }
+            )
+    }
+
+    fn start_exploration(&mut self, mode: TravelMode) -> bool {
+        self.cancel_travel();
+        if !self.exploration_start_is_safe() {
+            self.message("ne ⟨v2:mogti⟩ nyně izslědovati");
+            return false;
+        }
+        let plan = self.exploration_plan(mode, &HashSet::new());
+        let ExplorationPlan::Move {
+            subtarget,
+            finishing_closest,
+            ..
+        } = plan
+        else {
+            self.finish_exploration(match plan {
+                ExplorationPlan::Complete(reason) => reason,
+                ExplorationPlan::Move { .. } => unreachable!(),
+            });
+            return false;
+        };
+        self.automation = Some(AutomationState {
+            mode,
+            subtarget: Some(subtarget),
+            finishing_closest,
+            knowledge_count: self.known_cell_count(),
+            message_serial: self.message_serial,
+            exhausted_frontiers: HashSet::new(),
+            observed_interests: self.visible_interests(),
+        });
+        self.automation_damage_seen = false;
+        true
+    }
+
+    fn exploration_start_is_safe(&self) -> bool {
+        self.end == EndState::Playing
+            && !self.player.conditions.blind
+            && !self.player.conditions.confused
+            && self.player.conditions.asleep_turns == 0
+            && self.player.conditions.held_turns == 0
+            && !self.renderer_visible_hostile()
+    }
+
+    fn renderer_visible_hostile(&self) -> bool {
+        self.monsters.iter().any(|monster| {
+            let normally_seen = self.can_see_monster(monster);
+            let rendered = normally_seen || self.player.conditions.detect_monsters;
+            let concealed_xeroc = normally_seen && monster.kind == 23 && monster.disguise != 'X';
+            rendered && !concealed_xeroc
+        })
     }
 
     /// The knowledge-safe facts needed to construct a contextual tile menu.
@@ -849,6 +1004,7 @@ impl Game {
         let displayed_glyph = if in_bounds { self.glyph_at(pos) } else { ' ' };
         PointerTileView {
             in_bounds,
+            known: self.dungeon.map.get(pos).is_some_and(|cell| cell.seen),
             displayed_glyph,
             known_passable: self.travel_tile_known(pos),
             visible_monster: in_bounds
@@ -864,8 +1020,11 @@ impl Game {
         TravelSnapshot {
             depth: self.depth,
             hp: self.player.stats.hp,
+            blind: self.player.conditions.blind,
+            confused: self.player.conditions.confused,
             held_turns: self.player.conditions.held_turns,
             asleep_turns: self.player.conditions.asleep_turns,
+            message_serial: self.message_serial,
             visible_monsters: self
                 .monsters
                 .iter()
@@ -887,7 +1046,7 @@ impl Game {
             || self.depth != before.depth
             || self.player.pos != expected
             || self.player.stats.hp < before.hp
-            || self.travel_damage_seen
+            || self.automation_damage_seen
             || self.player.conditions.held_turns > before.held_turns
             || self.player.conditions.asleep_turns > before.asleep_turns
             || stepped_on_trap
@@ -896,13 +1055,45 @@ impl Game {
             })
     }
 
-    /// Execute one ordinary movement command along the current pointer route.
-    /// Returns the ordinary command result so callers can observe whether the
-    /// attempted step consumed a turn.
+    fn exploration_interrupted(
+        &self,
+        before: &TravelSnapshot,
+        expected: Pos,
+        stepped_on_trap: bool,
+        result: CommandResult,
+        observed_interests: &HashSet<VisibleInterest>,
+    ) -> bool {
+        !result.consumed_turn
+            || self.end != EndState::Playing
+            || self.depth != before.depth
+            || self.player.pos != expected
+            || self.player.stats.hp < before.hp
+            || self.automation_damage_seen
+            || (!before.blind && self.player.conditions.blind)
+            || (!before.confused && self.player.conditions.confused)
+            || self.player.conditions.held_turns > before.held_turns
+            || self.player.conditions.asleep_turns > before.asleep_turns
+            || stepped_on_trap
+            || self.message_serial != before.message_serial
+            || self
+                .visible_interests()
+                .iter()
+                .any(|interest| !observed_interests.contains(interest))
+    }
+
+    /// Execute one ordinary movement command along the active exact-travel or
+    /// exploration route.
     pub fn advance_travel(&mut self) -> CommandResult {
-        let Some(destination) = self.travel_target else {
+        let Some(mode) = self.travel_mode() else {
             return CommandResult::FREE;
         };
+        match mode {
+            TravelMode::Destination(destination) => self.advance_destination(destination),
+            TravelMode::Explore | TravelMode::ExploreToward(_) => self.advance_exploration(mode),
+        }
+    }
+
+    fn advance_destination(&mut self, destination: Pos) -> CommandResult {
         let Some(next) = self.travel_first_step(destination) else {
             self.cancel_travel();
             return CommandResult::FREE;
@@ -920,24 +1111,134 @@ impl Game {
             .is_some_and(|cell| cell.trap.is_some())
             && !self.player.conditions.levitating
             && self.floor_items.iter().all(|item| item.pos != Some(next));
-        self.travel_damage_seen = false;
+        self.automation_damage_seen = false;
         let before = self.travel_snapshot();
         let result = self.execute(Command::Move(direction));
         let interrupted = self.travel_interrupted(&before, next, stepped_on_trap, result);
-        self.travel_damage_seen = false;
+        self.automation_damage_seen = false;
         if next == destination || interrupted {
             self.cancel_travel();
         }
         result
     }
 
+    fn advance_exploration(&mut self, mode: TravelMode) -> CommandResult {
+        if !self.exploration_start_is_safe() {
+            self.cancel_travel();
+            return CommandResult::FREE;
+        }
+        let session_interrupted = self.automation.as_ref().is_some_and(|automation| {
+            self.message_serial != automation.message_serial
+                || self
+                    .visible_interests()
+                    .iter()
+                    .any(|interest| !automation.observed_interests.contains(interest))
+        });
+        if session_interrupted {
+            self.cancel_travel();
+            return CommandResult::FREE;
+        }
+
+        let knowledge_count = self.known_cell_count();
+        if let Some(automation) = self.automation.as_mut()
+            && knowledge_count != automation.knowledge_count
+        {
+            automation.knowledge_count = knowledge_count;
+            automation.subtarget = None;
+            automation.finishing_closest = false;
+            automation.exhausted_frontiers.clear();
+        }
+        let exhausted = self
+            .automation
+            .as_ref()
+            .map(|automation| automation.exhausted_frontiers.clone())
+            .unwrap_or_default();
+        let plan = self.exploration_plan(mode, &exhausted);
+        let ExplorationPlan::Move {
+            next,
+            subtarget,
+            finishing_closest,
+        } = plan
+        else {
+            self.cancel_travel();
+            if let ExplorationPlan::Complete(reason) = plan {
+                self.finish_exploration(reason);
+            }
+            return CommandResult::FREE;
+        };
+
+        if let Some(automation) = self.automation.as_mut() {
+            automation.subtarget = Some(subtarget);
+            automation.finishing_closest = finishing_closest;
+        }
+        let dx = next.x - self.player.pos.x;
+        let dy = next.y - self.player.pos.y;
+        let Some(direction) = Direction::from_delta(dx, dy) else {
+            self.cancel_travel();
+            return CommandResult::FREE;
+        };
+        let stepped_on_trap = self
+            .dungeon
+            .map
+            .get(next)
+            .is_some_and(|cell| cell.trap.is_some())
+            && !self.player.conditions.levitating
+            && self.floor_items.iter().all(|item| item.pos != Some(next));
+        let observed_interests = self
+            .automation
+            .as_ref()
+            .map(|automation| automation.observed_interests.clone())
+            .unwrap_or_default();
+        self.automation_damage_seen = false;
+        let before = self.travel_snapshot();
+        let result = self.execute(Command::Move(direction));
+        let interrupted = self.exploration_interrupted(
+            &before,
+            next,
+            stepped_on_trap,
+            result,
+            &observed_interests,
+        );
+        self.automation_damage_seen = false;
+        if interrupted {
+            self.cancel_travel();
+            return result;
+        }
+
+        let new_knowledge_count = self.known_cell_count();
+        if let Some(automation) = self.automation.as_mut() {
+            if new_knowledge_count != automation.knowledge_count {
+                automation.exhausted_frontiers.clear();
+            } else if next == subtarget && !finishing_closest {
+                automation.exhausted_frontiers.insert(subtarget);
+            }
+            automation.knowledge_count = new_knowledge_count;
+        }
+
+        let reached_target =
+            matches!(mode, TravelMode::ExploreToward(target) if self.player.pos == target);
+        if reached_target {
+            self.cancel_travel();
+        } else if finishing_closest && self.player.pos == subtarget {
+            self.cancel_travel();
+            self.finish_exploration(ExplorationCompletion::CannotGetCloser);
+        }
+        result
+    }
+
     fn travel_first_step(&self, destination: Pos) -> Option<Pos> {
-        let start = self.player.pos;
         if !self.travel_tile_known(destination) {
             return None;
         }
+        let graph = self.known_graph(false);
+        self.graph_first_step(&graph, destination)
+    }
+
+    fn known_graph(&self, auto_explore: bool) -> KnownGraph {
+        let start = self.player.pos;
         let mut frontier = VecDeque::from([start]);
         let mut parent = HashMap::from([(start, start)]);
+        let mut distance = HashMap::from([(start, 0)]);
         const DIRECTIONS: [Direction; 8] = [
             Direction::Left,
             Direction::Down,
@@ -949,34 +1250,174 @@ impl Game {
             Direction::DownRight,
         ];
         while let Some(current) = frontier.pop_front() {
-            if current == destination {
-                break;
-            }
             for direction in DIRECTIONS {
                 let (dx, dy) = direction.delta();
                 let next = current.offset(dx, dy);
-                if parent.contains_key(&next) || !self.travel_tile_known(next) {
+                let known = if auto_explore {
+                    self.auto_explore_tile_known(next)
+                } else {
+                    self.travel_tile_known(next)
+                };
+                if parent.contains_key(&next) || !known {
                     continue;
                 }
+                let side_known = |side| {
+                    if auto_explore {
+                        self.auto_explore_tile_known(side)
+                    } else {
+                        self.travel_tile_known(side)
+                    }
+                };
                 if dx != 0
                     && dy != 0
-                    && (!self.travel_tile_known(current.offset(dx, 0))
-                        || !self.travel_tile_known(current.offset(0, dy)))
+                    && (!side_known(current.offset(dx, 0)) || !side_known(current.offset(0, dy)))
                 {
                     continue;
                 }
                 parent.insert(next, current);
+                distance.insert(next, distance[&current] + 1);
                 frontier.push_back(next);
             }
         }
-        if !parent.contains_key(&destination) {
+        KnownGraph { parent, distance }
+    }
+
+    fn graph_first_step(&self, graph: &KnownGraph, destination: Pos) -> Option<Pos> {
+        let start = self.player.pos;
+        if destination == start || !graph.parent.contains_key(&destination) {
             return None;
         }
         let mut step = destination;
-        while parent[&step] != start {
-            step = parent[&step];
+        while graph.parent[&step] != start {
+            step = graph.parent[&step];
         }
         Some(step)
+    }
+
+    fn exploration_plan(
+        &self,
+        mode: TravelMode,
+        exhausted_frontiers: &HashSet<Pos>,
+    ) -> ExplorationPlan {
+        let graph = self.known_graph(true);
+        if let TravelMode::ExploreToward(target) = mode {
+            let target_known = self.dungeon.map.get(target).is_some_and(|cell| cell.seen);
+            if target_known {
+                if self.auto_explore_tile_known(target) && graph.parent.contains_key(&target) {
+                    if target == self.player.pos {
+                        return ExplorationPlan::Complete(ExplorationCompletion::TargetReached);
+                    }
+                    return ExplorationPlan::Move {
+                        next: self
+                            .graph_first_step(&graph, target)
+                            .expect("reachable non-player target has a first step"),
+                        subtarget: target,
+                        finishing_closest: false,
+                    };
+                }
+                return self.closest_reachable_plan(&graph, target);
+            }
+        }
+
+        let mut frontiers: Vec<Pos> = graph
+            .parent
+            .keys()
+            .copied()
+            .filter(|pos| {
+                *pos != self.player.pos
+                    && !exhausted_frontiers.contains(pos)
+                    && self.is_exploration_frontier(*pos)
+            })
+            .collect();
+        match mode {
+            TravelMode::Explore => {
+                frontiers.sort_by_key(|pos| (graph.distance[pos], pos.y, pos.x));
+            }
+            TravelMode::ExploreToward(target) => {
+                frontiers.sort_by_key(|pos| {
+                    (
+                        chebyshev_distance(*pos, target),
+                        graph.distance[pos],
+                        pos.y,
+                        pos.x,
+                    )
+                });
+            }
+            TravelMode::Destination(_) => unreachable!("exact travel does not use frontier plans"),
+        }
+        if let Some(subtarget) = frontiers.first().copied() {
+            return ExplorationPlan::Move {
+                next: self
+                    .graph_first_step(&graph, subtarget)
+                    .expect("frontier excludes the player"),
+                subtarget,
+                finishing_closest: false,
+            };
+        }
+        match mode {
+            TravelMode::Explore => ExplorationPlan::Complete(ExplorationCompletion::NoFrontier),
+            TravelMode::ExploreToward(target) => self.closest_reachable_plan(&graph, target),
+            TravelMode::Destination(_) => unreachable!("exact travel does not use frontier plans"),
+        }
+    }
+
+    fn closest_reachable_plan(&self, graph: &KnownGraph, target: Pos) -> ExplorationPlan {
+        let closest = graph.parent.keys().copied().min_by_key(|pos| {
+            (
+                chebyshev_distance(*pos, target),
+                graph.distance[pos],
+                pos.y,
+                pos.x,
+            )
+        });
+        let Some(subtarget) = closest else {
+            return ExplorationPlan::Complete(ExplorationCompletion::CannotGetCloser);
+        };
+        if subtarget == self.player.pos {
+            return ExplorationPlan::Complete(ExplorationCompletion::CannotGetCloser);
+        }
+        ExplorationPlan::Move {
+            next: self
+                .graph_first_step(graph, subtarget)
+                .expect("closest non-player tile is reachable"),
+            subtarget,
+            finishing_closest: true,
+        }
+    }
+
+    fn is_exploration_frontier(&self, pos: Pos) -> bool {
+        const NEIGHBORS: [(i32, i32); 8] = [
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 0),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+        ];
+        NEIGHBORS.into_iter().any(|(dx, dy)| {
+            let unseen = self
+                .dungeon
+                .map
+                .get(pos.offset(dx, dy))
+                .is_some_and(|cell| !cell.seen);
+            if !unseen {
+                return false;
+            }
+            dx == 0
+                || dy == 0
+                || (self.auto_explore_tile_known(pos.offset(dx, 0))
+                    && self.auto_explore_tile_known(pos.offset(0, dy)))
+        })
+    }
+
+    fn known_cell_count(&self) -> usize {
+        self.dungeon
+            .map
+            .iter()
+            .filter(|(_, cell)| cell.seen)
+            .count()
     }
 
     fn travel_tile_known(&self, pos: Pos) -> bool {
@@ -986,12 +1427,59 @@ impl Game {
             .is_some_and(|cell| cell.seen && cell.terrain.passable())
     }
 
+    fn auto_explore_tile_known(&self, pos: Pos) -> bool {
+        self.dungeon
+            .map
+            .get(pos)
+            .is_some_and(|cell| cell.seen && cell.terrain.passable() && !cell.trap_revealed)
+    }
+
+    fn visible_interests(&self) -> HashSet<VisibleInterest> {
+        let mut interests = HashSet::new();
+        for monster in &self.monsters {
+            let normally_seen = self.can_see_monster(monster);
+            if normally_seen || self.player.conditions.detect_monsters {
+                if normally_seen && monster.kind == 23 && monster.disguise != 'X' {
+                    interests.insert(VisibleInterest::Object(monster.id));
+                } else {
+                    interests.insert(VisibleInterest::Monster(monster.id));
+                }
+            }
+        }
+        for item in &self.floor_items {
+            if item.pos.is_some_and(|pos| self.currently_visible(pos)) {
+                interests.insert(VisibleInterest::Object(item.id));
+            }
+        }
+        if self.currently_visible(self.dungeon.stairs) {
+            interests.insert(VisibleInterest::Stairs);
+        }
+        for (pos, cell) in self.dungeon.map.iter() {
+            if cell.trap_revealed && self.currently_visible(pos) {
+                interests.insert(VisibleInterest::Trap(pos));
+            }
+        }
+        interests
+    }
+
+    fn finish_exploration(&mut self, completion: ExplorationCompletion) {
+        match completion {
+            ExplorationCompletion::TargetReached => {}
+            ExplorationCompletion::CannotGetCloser => {
+                self.message("ne ⟨v2:mogti⟩ izslědovati bliže");
+            }
+            ExplorationCompletion::NoFrontier => {
+                self.message("ne ⟨v2:mogti⟩ dalje izslědovati");
+            }
+        }
+    }
+
     fn damage_player(&mut self, damage: i32) {
         if damage <= 0 {
             return;
         }
-        if self.travel_target.is_some() {
-            self.travel_damage_seen = true;
+        if self.automation.is_some() {
+            self.automation_damage_seen = true;
         }
         self.player.stats.hp -= damage;
     }
@@ -1024,6 +1512,7 @@ impl Game {
             Command::Move(d) => self.move_player(d),
             Command::Run(d) => self.run_player(d, false),
             Command::RunUntilInteresting(d) => self.run_player(d, true),
+            Command::AutoExplore => CommandResult::FREE,
             Command::Rest => CommandResult::TURN,
             Command::Search => {
                 self.search();
@@ -5698,6 +6187,427 @@ mod tests {
             cell.remembered = '#';
         }
         (game, start)
+    }
+
+    fn blank_exploration_game(seed: u64) -> (Game, Pos) {
+        let mut game = Game::new(seed);
+        game.monsters.clear();
+        game.floor_items.clear();
+        game.wandering_countdown = 10_000;
+        game.dungeon.map.clear();
+        for y in 1..crate::map::MAP_HEIGHT {
+            for x in 0..crate::map::MAP_WIDTH {
+                let cell = game.dungeon.map.get_mut(Pos::new(x, y)).unwrap();
+                cell.seen = true;
+                cell.terrain = Terrain::Void;
+                cell.remembered = ' ';
+            }
+        }
+        let start = Pos::new(20, 10);
+        game.player.pos = start;
+        game.dungeon.stairs = Pos::new(79, 22);
+        mark_known_path(&mut game, &[start]);
+        (game, start)
+    }
+
+    fn mark_known_path(game: &mut Game, positions: &[Pos]) {
+        for &pos in positions {
+            let cell = game.dungeon.map.get_mut(pos).unwrap();
+            cell.seen = true;
+            cell.terrain = Terrain::Passage;
+            cell.remembered = '#';
+            cell.trap = None;
+            cell.trap_revealed = false;
+        }
+    }
+
+    fn mark_unseen(game: &mut Game, pos: Pos) {
+        let cell = game.dungeon.map.get_mut(pos).unwrap();
+        cell.seen = false;
+        cell.remembered = ' ';
+    }
+
+    #[test]
+    fn ordinary_and_directed_exploration_use_their_documented_frontier_rankings() {
+        let (mut game, start) = blank_exploration_game(8_000);
+        let long_targetward_path = [
+            start.offset(0, -1),
+            start.offset(0, -2),
+            start.offset(-1, -2),
+            start.offset(-2, -2),
+            start.offset(-3, -2),
+            start.offset(-4, -2),
+            start.offset(-5, -2),
+        ];
+        let short_path = [start.offset(-1, 0), start.offset(-2, 0)];
+        mark_known_path(&mut game, &long_targetward_path);
+        mark_known_path(&mut game, &short_path);
+        let directed_frontier = *long_targetward_path.last().unwrap();
+        let nearest_frontier = *short_path.last().unwrap();
+        mark_unseen(&mut game, directed_frontier.offset(-1, 0));
+        mark_unseen(&mut game, nearest_frontier.offset(0, 1));
+        let target = Pos::new(10, 8);
+        mark_unseen(&mut game, target);
+
+        let ordinary = game.exploration_plan(TravelMode::Explore, &HashSet::new());
+        let directed = game.exploration_plan(TravelMode::ExploreToward(target), &HashSet::new());
+
+        assert!(matches!(
+            ordinary,
+            ExplorationPlan::Move {
+                subtarget,
+                finishing_closest: false,
+                ..
+            } if subtarget == nearest_frontier
+        ));
+        assert!(matches!(
+            directed,
+            ExplorationPlan::Move {
+                subtarget,
+                finishing_closest: false,
+                ..
+            } if subtarget == directed_frontier
+        ));
+    }
+
+    #[test]
+    fn directed_plan_is_invariant_under_every_unseen_target_content() {
+        let (mut base, start) = blank_exploration_game(8_010);
+        let frontier = start.offset(-2, 0);
+        mark_known_path(&mut base, &[start.offset(-1, 0), frontier]);
+        mark_unseen(&mut base, frontier.offset(-1, 0));
+        let target = Pos::new(10, 10);
+        mark_unseen(&mut base, target);
+        let expected = base.exploration_plan(TravelMode::ExploreToward(target), &HashSet::new());
+
+        let mut changed = base.clone();
+        let target_cell = changed.dungeon.map.get_mut(target).unwrap();
+        target_cell.terrain = Terrain::SecretDoor;
+        target_cell.trap = Some(Trap::Teleport);
+        target_cell.trap_revealed = false;
+        let item_id = changed.id();
+        let mut item = Item::basic(item_id, ItemKind::Bizarre('&'), 0);
+        item.pos = Some(target);
+        changed.floor_items.push(item);
+        let monster_id = changed.id();
+        let mut monster = monster::create(monster_id, 0, target, changed.depth, &mut changed.rng);
+        monster.flags |= monster::INVISIBLE;
+        changed.monsters.push(monster);
+
+        assert_eq!(
+            changed.exploration_plan(TravelMode::ExploreToward(target), &HashSet::new()),
+            expected
+        );
+    }
+
+    #[test]
+    fn auto_explore_avoids_revealed_traps_but_not_hidden_trap_knowledge() {
+        let (mut game, start) = blank_exploration_game(8_011);
+        let trapped = start.offset(-1, 0);
+        mark_known_path(&mut game, &[trapped, start.offset(-2, 0)]);
+        game.dungeon.map.get_mut(trapped).unwrap().trap = Some(Trap::Bear);
+
+        assert!(game.known_graph(false).parent.contains_key(&trapped));
+        assert!(game.known_graph(true).parent.contains_key(&trapped));
+
+        game.dungeon.map.get_mut(trapped).unwrap().trap_revealed = true;
+        assert!(game.known_graph(false).parent.contains_key(&trapped));
+        assert!(!game.known_graph(true).parent.contains_key(&trapped));
+    }
+
+    #[test]
+    fn directed_exploration_switches_to_exact_or_closest_when_target_becomes_known() {
+        let (mut reachable, start) = blank_exploration_game(8_012);
+        let frontier = start.offset(-2, 0);
+        let target = start.offset(-3, 0);
+        mark_known_path(&mut reachable, &[start.offset(-1, 0), frontier]);
+        mark_unseen(&mut reachable, target);
+        assert!(matches!(
+            reachable.exploration_plan(TravelMode::ExploreToward(target), &HashSet::new()),
+            ExplorationPlan::Move { subtarget, .. } if subtarget == frontier
+        ));
+
+        mark_known_path(&mut reachable, &[target]);
+        assert!(matches!(
+            reachable.exploration_plan(TravelMode::ExploreToward(target), &HashSet::new()),
+            ExplorationPlan::Move {
+                subtarget,
+                finishing_closest: false,
+                ..
+            } if subtarget == target
+        ));
+
+        reachable.dungeon.map.get_mut(target).unwrap().terrain = Terrain::WallVertical;
+        assert!(matches!(
+            reachable.exploration_plan(TravelMode::ExploreToward(target), &HashSet::new()),
+            ExplorationPlan::Move {
+                subtarget,
+                finishing_closest: true,
+                ..
+            } if subtarget == frontier
+        ));
+    }
+
+    #[test]
+    fn exhausted_frontiers_terminate_instead_of_looping() {
+        let (mut game, start) = blank_exploration_game(8_013);
+        let frontier = start.offset(-1, 0);
+        mark_known_path(&mut game, &[frontier]);
+        mark_unseen(&mut game, frontier.offset(-1, 0));
+
+        assert!(matches!(
+            game.exploration_plan(TravelMode::Explore, &HashSet::new()),
+            ExplorationPlan::Move { subtarget, .. } if subtarget == frontier
+        ));
+        assert_eq!(
+            game.exploration_plan(TravelMode::Explore, &HashSet::from([frontier])),
+            ExplorationPlan::Complete(ExplorationCompletion::NoFrontier)
+        );
+    }
+
+    #[test]
+    fn auto_explore_start_safety_and_concealed_xeroc_use_renderer_knowledge() {
+        let (mut base, start) = blank_exploration_game(8_014);
+        mark_known_path(&mut base, &[start.offset(-1, 0)]);
+        mark_unseen(&mut base, start.offset(-2, 0));
+        for mutate in [
+            |game: &mut Game| game.player.conditions.blind = true,
+            |game: &mut Game| game.player.conditions.confused = true,
+            |game: &mut Game| game.player.conditions.asleep_turns = 1,
+            |game: &mut Game| game.player.conditions.held_turns = 1,
+        ] {
+            let mut unsafe_game = base.clone();
+            mutate(&mut unsafe_game);
+            assert!(!unsafe_game.can_auto_explore());
+        }
+
+        let id = base.id();
+        let mut xeroc = monster::create(id, 23, start.offset(1, 0), base.depth, &mut base.rng);
+        xeroc.disguise = '!';
+        base.monsters.push(xeroc);
+        assert!(!base.renderer_visible_hostile());
+        assert!(
+            base.visible_interests()
+                .contains(&VisibleInterest::Object(id))
+        );
+        assert!(base.can_auto_explore());
+
+        base.monsters[0].disguise = 'X';
+        assert!(base.renderer_visible_hostile());
+        assert!(!base.can_auto_explore());
+    }
+
+    #[test]
+    fn auto_explore_steps_are_ordinary_turns_and_new_messages_cancel_before_a_step() {
+        let (mut moving, start) = blank_exploration_game(8_015);
+        mark_known_path(&mut moving, &[start.offset(-1, 0)]);
+        mark_unseen(&mut moving, start.offset(-2, 0));
+        let turn = moving.turn;
+        assert!(moving.start_auto_explore());
+        assert_eq!(moving.travel_mode(), Some(TravelMode::Explore));
+        let result = moving.advance_travel();
+        assert!(result.consumed_turn);
+        assert_eq!(moving.turn, turn + 1);
+        assert_eq!(moving.player.pos, start.offset(-1, 0));
+
+        let (mut interrupted, start) = blank_exploration_game(8_016);
+        mark_known_path(&mut interrupted, &[start.offset(-1, 0)]);
+        mark_unseen(&mut interrupted, start.offset(-2, 0));
+        assert!(interrupted.start_auto_explore());
+        interrupted.message("něčto sę stalo");
+        assert_eq!(interrupted.advance_travel(), CommandResult::FREE);
+        assert_eq!(interrupted.player.pos, start);
+        assert!(!interrupted.is_traveling());
+    }
+
+    #[test]
+    fn visible_interests_are_seeded_and_automation_is_never_serialized() {
+        let (mut game, start) = blank_exploration_game(8_017);
+        mark_known_path(&mut game, &[start.offset(-1, 0)]);
+        mark_unseen(&mut game, start.offset(-2, 0));
+        let item_id = game.id();
+        let mut item = Item::basic(item_id, ItemKind::Bizarre('&'), 0);
+        item.pos = Some(start);
+        game.floor_items.push(item);
+
+        assert!(game.start_auto_explore());
+        assert!(
+            game.automation
+                .as_ref()
+                .unwrap()
+                .observed_interests
+                .contains(&VisibleInterest::Object(item_id))
+        );
+        let encoded = serde_json::to_string(&game).unwrap();
+        let restored: Game = serde_json::from_str(&encoded).unwrap();
+        assert!(!restored.is_traveling());
+    }
+
+    #[test]
+    fn auto_explore_interruption_classifier_covers_conditions_and_visible_interests() {
+        let (mut base, start) = blank_exploration_game(8_018);
+        mark_known_path(&mut base, &[start.offset(-1, 0)]);
+        mark_unseen(&mut base, start.offset(-2, 0));
+        assert!(base.start_auto_explore());
+        let before = base.travel_snapshot();
+        let observed = base.visible_interests();
+        assert!(!base.exploration_interrupted(
+            &before,
+            start,
+            false,
+            CommandResult::TURN,
+            &observed
+        ));
+        assert!(base.exploration_interrupted(
+            &before,
+            start,
+            false,
+            CommandResult::FREE,
+            &observed
+        ));
+        assert!(base.exploration_interrupted(&before, start, true, CommandResult::TURN, &observed));
+
+        for mutate in [
+            |game: &mut Game| game.depth += 1,
+            |game: &mut Game| game.player.pos = game.player.pos.offset(1, 0),
+            |game: &mut Game| game.player.stats.hp -= 1,
+            |game: &mut Game| game.player.conditions.blind = true,
+            |game: &mut Game| game.player.conditions.confused = true,
+            |game: &mut Game| game.player.conditions.held_turns += 1,
+            |game: &mut Game| game.player.conditions.asleep_turns += 1,
+            |game: &mut Game| game.message_serial += 1,
+        ] {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert!(changed.exploration_interrupted(
+                &before,
+                start,
+                false,
+                CommandResult::TURN,
+                &observed
+            ));
+        }
+        let mut damaged = base.clone();
+        damaged.automation_damage_seen = true;
+        assert!(damaged.exploration_interrupted(
+            &before,
+            start,
+            false,
+            CommandResult::TURN,
+            &observed
+        ));
+
+        let mut item_found = base.clone();
+        let item_id = item_found.id();
+        let mut item = Item::basic(item_id, ItemKind::Bizarre('&'), 0);
+        item.pos = Some(start);
+        item_found.floor_items.push(item);
+        assert!(item_found.exploration_interrupted(
+            &before,
+            start,
+            false,
+            CommandResult::TURN,
+            &observed
+        ));
+
+        let mut monster_found = base.clone();
+        let monster_id = monster_found.id();
+        monster_found.monsters.push(monster::create(
+            monster_id,
+            0,
+            start.offset(1, 0),
+            monster_found.depth,
+            &mut monster_found.rng,
+        ));
+        assert!(monster_found.exploration_interrupted(
+            &before,
+            start,
+            false,
+            CommandResult::TURN,
+            &observed
+        ));
+
+        let mut invisible = base.clone();
+        let invisible_id = invisible.id();
+        let mut hidden = monster::create(
+            invisible_id,
+            0,
+            start.offset(1, 0),
+            invisible.depth,
+            &mut invisible.rng,
+        );
+        hidden.flags |= monster::INVISIBLE;
+        invisible.monsters.push(hidden);
+        assert!(!invisible.exploration_interrupted(
+            &before,
+            start,
+            false,
+            CommandResult::TURN,
+            &observed
+        ));
+
+        let mut stairs_found = base.clone();
+        stairs_found.dungeon.stairs = start;
+        assert!(stairs_found.exploration_interrupted(
+            &before,
+            start,
+            false,
+            CommandResult::TURN,
+            &observed
+        ));
+
+        let mut trap_found = base.clone();
+        trap_found.dungeon.map.get_mut(start).unwrap().trap_revealed = true;
+        assert!(trap_found.exploration_interrupted(
+            &before,
+            start,
+            false,
+            CommandResult::TURN,
+            &observed
+        ));
+    }
+
+    #[test]
+    fn auto_explore_diagonals_require_both_known_safe_side_tiles() {
+        let (mut game, start) = blank_exploration_game(8_019);
+        let diagonal = start.offset(-1, -1);
+        let left = start.offset(-1, 0);
+        mark_known_path(&mut game, &[diagonal, left]);
+        let graph = game.known_graph(true);
+        assert_eq!(game.graph_first_step(&graph, diagonal), Some(left));
+        mark_known_path(&mut game, &[start.offset(0, -1)]);
+        let graph = game.known_graph(true);
+        assert_eq!(game.graph_first_step(&graph, diagonal), Some(diagonal));
+        game.dungeon
+            .map
+            .get_mut(start.offset(0, -1))
+            .unwrap()
+            .trap_revealed = true;
+        let graph = game.known_graph(true);
+        assert_eq!(game.graph_first_step(&graph, diagonal), Some(left));
+    }
+
+    #[test]
+    fn generated_auto_explore_runs_have_a_conservative_termination_bound() {
+        for seed in 8_100..8_116 {
+            let mut game = Game::new(seed);
+            game.monsters.clear();
+            game.floor_items.clear();
+            game.wandering_countdown = 10_000;
+            if !game.start_auto_explore() {
+                continue;
+            }
+            for _ in 0..(crate::map::MAP_WIDTH * crate::map::MAP_HEIGHT * 2) {
+                if !game.is_traveling() {
+                    break;
+                }
+                game.advance_travel();
+            }
+            assert!(
+                !game.is_traveling(),
+                "seed {seed} exceeded the exploration progress bound"
+            );
+        }
     }
 
     #[test]
