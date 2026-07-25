@@ -1193,6 +1193,36 @@ fn record_game_score(game: &Game) -> Result<Vec<score::ScoreEntry>, String> {
         .map_err(|error| error.to_string())
 }
 
+fn fresh_restart_seed(previous_dungeon_number: u32) -> u64 {
+    let seed = mrzavec::platform::random_seed();
+    if seed as u32 == previous_dungeon_number {
+        seed.wrapping_add(1)
+    } else {
+        seed
+    }
+}
+
+fn restart_after_death(state: &mut State, seed: u64) {
+    debug_assert_eq!(state.game.end, mrzavec::game::EndState::Dead);
+    let options = state.game.options.clone();
+    let mut game = Game::new(seed);
+    game.options = options;
+    let message_serial_seen = game.message_serial;
+    *state = State {
+        game,
+        modal: None,
+        preserve_message_case: false,
+        slow_discovery_lines: Vec::new(),
+        message_serial_seen,
+        visible_message: None,
+        pending: None,
+        score_recorded: false,
+        input_buffer: String::new(),
+        count_prefix: String::new(),
+        counted_command: None,
+    };
+}
+
 fn finalize_end(mut state: ResMut<State>) {
     if state.score_recorded || state.game.end == mrzavec::game::EndState::Playing {
         return;
@@ -1781,7 +1811,15 @@ fn tile_actions(state: &State, target: Pos, displayed_glyph: char) -> Vec<Action
 
 fn modal_action_commands(state: &State) -> Vec<char> {
     if state.game.end != mrzavec::game::EndState::Playing {
-        return vec!['\u{1b}'];
+        let mut commands = Vec::with_capacity(2);
+        if state.game.end == mrzavec::game::EndState::Dead
+            && state.score_recorded
+            && state.modal.is_some()
+        {
+            commands.push(' ');
+        }
+        commands.push('\u{1b}');
+        return commands;
     }
     let mut commands = match state.pending {
         Some(Pending::SaveConfirm | Pending::SaveOverwrite | Pending::QuitConfirm) => {
@@ -3658,7 +3696,10 @@ fn keyboard(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, input: KeyboardSta
             return;
         }
         if modal.offset > 0 || state.game.end != mrzavec::game::EndState::Playing {
-            if state.game.end != mrzavec::game::EndState::Playing {
+            if state.game.end == mrzavec::game::EndState::Dead {
+                let seed = fresh_restart_seed(state.game.dungeon_number);
+                restart_after_death(&mut state, seed);
+            } else if state.game.end != mrzavec::game::EndState::Playing {
                 app_exit.write(AppExit::Success);
             } else {
                 state.modal = None;
@@ -8458,6 +8499,42 @@ mod tests {
     }
 
     #[test]
+    fn completed_death_screen_touch_actions_can_restart_or_exit() {
+        let mut ended = state(91_230);
+        ended.game.end = mrzavec::game::EndState::Dead;
+        ended.modal = Some(Modal::full_screen("tombstone"));
+        ended.score_recorded = true;
+        let previous_dungeon_number = ended.game.dungeon_number;
+        let specs = modal_action_specs(&ended);
+        assert_eq!(action_commands(&specs), vec![' ', '\u{1b}']);
+
+        let restart = specs
+            .iter()
+            .find(|spec| spec.action == TouchAction::Command(' '))
+            .expect("completed death screen has a touch restart action");
+        assert_eq!(restart.label, "Dalje");
+        let mut action_ui = ActionUi::default();
+        let mut injected = InjectedInput::default();
+        let mut deferred = DeferredTargetInput::default();
+        apply_action(
+            restart.action,
+            &mut action_ui,
+            &mut injected,
+            &mut deferred,
+            &ended,
+        );
+        assert_eq!(injected.0, Some(' '));
+
+        let mut app = keyboard_app(ended);
+        *app.world_mut().resource_mut::<InjectedInput>() = injected;
+        app.update();
+        let restarted = app.world().resource::<State>();
+        assert_eq!(restarted.game.end, mrzavec::game::EndState::Playing);
+        assert_ne!(restarted.game.dungeon_number, previous_dungeon_number);
+        assert!(app.world().resource::<Messages<AppExit>>().is_empty());
+    }
+
+    #[test]
     fn direction_prompts_have_all_eight_directions_and_escape() {
         let mut state = state(91_024);
         state.pending = Some(Pending::MoveDirection);
@@ -9854,6 +9931,63 @@ mod tests {
         ended_app.update();
         assert_eq!(ended_app.world().resource::<MovementRepeat>().key, None);
         assert_eq!(ended_app.world().resource::<State>().game.turn, turn);
+    }
+
+    #[test]
+    fn space_on_completed_death_screen_starts_a_fresh_game_without_exiting() {
+        let mut initial = state(106_300);
+        initial.game.options.name = "Rodney".into();
+        initial.game.options.terse = true;
+        let expected_options = initial.game.options.clone();
+        let previous_dungeon_number = initial.game.dungeon_number;
+        initial.game.end = mrzavec::game::EndState::Dead;
+        initial.game.death_cause = Some("drakona".into());
+        initial.modal = Some(Modal::full_screen("tombstone"));
+        initial.pending = Some(Pending::More);
+        initial.preserve_message_case = true;
+        initial.slow_discovery_lines = vec!["old".into()];
+        initial.visible_message = Some("old".into());
+        initial.score_recorded = true;
+        initial.input_buffer = "old".into();
+        initial.count_prefix = "12".into();
+        initial.counted_command = Some((Command::Rest, 3));
+
+        let mut app = keyboard_app(initial);
+        press_keys(&mut app, &[KeyCode::Space]);
+        app.update();
+
+        let restarted = app.world().resource::<State>();
+        assert_eq!(restarted.game.end, mrzavec::game::EndState::Playing);
+        assert_ne!(restarted.game.dungeon_number, previous_dungeon_number);
+        assert_eq!(restarted.game.options, expected_options);
+        assert!(restarted.modal.is_none());
+        assert!(restarted.pending.is_none());
+        assert!(!restarted.preserve_message_case);
+        assert!(restarted.slow_discovery_lines.is_empty());
+        assert!(restarted.visible_message.is_none());
+        assert!(!restarted.score_recorded);
+        assert!(restarted.input_buffer.is_empty());
+        assert!(restarted.count_prefix.is_empty());
+        assert!(restarted.counted_command.is_none());
+        assert!(app.world().resource::<Messages<AppExit>>().is_empty());
+    }
+
+    #[test]
+    fn escape_on_completed_death_screen_still_exits() {
+        let mut initial = state(106_301);
+        initial.game.end = mrzavec::game::EndState::Dead;
+        initial.modal = Some(Modal::full_screen("tombstone"));
+        initial.score_recorded = true;
+
+        let mut app = keyboard_app(initial);
+        press_keys(&mut app, &[KeyCode::Escape]);
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<State>().game.end,
+            mrzavec::game::EndState::Dead
+        );
+        assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
     }
 
     #[test]
