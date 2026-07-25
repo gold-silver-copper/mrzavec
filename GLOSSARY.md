@@ -456,3 +456,33 @@ register).
 travel label (`idti` + directional `tamo`). The startup hint uses official
 `dotykati`, `karta`, and `pozicija`; ordinary action labels remain sourced from
 the canonical help metadata.
+
+## Pointer help and webpage refresh (2026-07-24)
+
+The post-PR-26 control model is now described by shared `src/help.rs` templates:
+the in-game `?` screen renders them before the complete `HELP_ENTRIES` list,
+the webpage repeats their rendered wording, and the language corpus includes
+the templates directly. This deliberately documents PR #25's contextual action
+sheets rather than PR #23's removed persistent dock.
+
+New help vocabulary is verification-grade official: **myš** (mouse),
+**tipkovnica** (keyboard), **znany** / **bezopasny** (known / safe),
+**opasnosť** (danger), **odkryťje** (discovery), **škoda** (damage),
+**spis** (list), **cělj** (target/destination), **směr** (direction),
+**knopka** (button), **tajna** (secret), **potvŕđeńje** (confirmation),
+**nastavjeńje** (setting), **strånica** (page), and **izbor** (choice).
+The verbs **izbirati**, **vlåčiti**, **pustiti**, **zatvoriti**, **izběgati**,
+**prěstavati**, and **odkryvati**, plus the adjective **prigodny**, were
+likewise checked as official; `lang::speak` produces every inflected form. The
+crate's imperative of `dotykati` is **dotyči**, which is reused verbatim on
+both help surfaces.
+
+Wording decisions: “S myšjų … dvukråtno” names the desktop double-click
+shortcut without introducing the generated loan verb *klikati*. “Bez myši”
+frames the touch path and explicitly says that two taps are unnecessary.
+“Znane pasti” means traps already revealed to the player, while “ne odkryvaje
+tajny” explains the contextual sheet's knowledge boundary without naming
+hidden information as route input. The safety summary favors readable player
+triggers (new command, danger, discovery, message, damage, level, a pending
+choice, or blocked progress) over renderer cadence and other implementation
+details.

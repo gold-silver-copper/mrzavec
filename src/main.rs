@@ -15,7 +15,8 @@ use bevy::{
 use mrzavec::command::Direction;
 use mrzavec::help::{
     ACTIONS_LABEL, ActionImportance, COMMANDS_LABEL, CommandCategory, EXPLORE_TOWARD_ACTION_LABEL,
-    HELP_ENTRIES, HelpEntry, TRAVEL_ACTION_LABEL,
+    HELP_COMMANDS_HEADING, HELP_ENTRIES, HelpEntry, POINTER_HELP_HEADING, POINTER_HELP_LINES,
+    TRAVEL_ACTION_LABEL,
 };
 use mrzavec::{
     DISPLAY_HEIGHT, DISPLAY_WIDTH, DUNGEON_FIRST_ROW, EVENT_ROWS, Game, STATUS_ROW,
@@ -6097,12 +6098,20 @@ fn discoveries_prompt(game: &Game) -> String {
 }
 
 fn help_text() -> String {
-    HELP_ENTRIES
-        .iter()
-        .filter(|entry| entry.print)
-        .map(|entry| help_entry_text(entry.command, entry.description))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut lines = Vec::with_capacity(
+        POINTER_HELP_LINES.len() + 3 + HELP_ENTRIES.iter().filter(|entry| entry.print).count(),
+    );
+    lines.push(format!("-- {} --", speak(POINTER_HELP_HEADING)));
+    lines.extend(POINTER_HELP_LINES.iter().map(|line| speak(line)));
+    lines.push(String::new());
+    lines.push(format!("-- {} --", speak(HELP_COMMANDS_HEADING)));
+    lines.extend(
+        HELP_ENTRIES
+            .iter()
+            .filter(|entry| entry.print)
+            .map(|entry| help_entry_text(entry.command, entry.description)),
+    );
+    lines.join("\n")
 }
 
 fn help_entry_text(ch: char, description: &str) -> String {
@@ -9101,6 +9110,53 @@ mod tests {
     }
 
     #[test]
+    fn webpage_documents_the_current_pointer_and_exploration_model() {
+        let html = include_str!("../web/index.html");
+        let mut visible = String::new();
+        let mut in_tag = false;
+        for ch in html.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => visible.push(ch),
+                _ => {}
+            }
+        }
+        let visible = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+        let source = html.split_whitespace().collect::<Vec<_>>().join(" ");
+        let commands_label = speak(COMMANDS_LABEL);
+        let explore_entry = help_entry('x').expect("auto-explore is a printable help entry");
+        let explore_action_label = speak(
+            explore_entry
+                .action_label
+                .expect("auto-explore has a pointer label"),
+        );
+        let explore_description = speak(explore_entry.description).trim().to_owned();
+
+        assert!(visible.contains(&speak(POINTER_HELP_HEADING)));
+        for line in POINTER_HELP_LINES {
+            assert!(
+                visible.contains(&speak(line)),
+                "web pointer guide is missing: {}",
+                speak(line)
+            );
+        }
+        assert!(visible.contains(TRAVEL_ACTION_LABEL));
+        assert!(visible.contains(EXPLORE_TOWARD_ACTION_LABEL));
+        assert!(visible.contains(&format!("{commands_label} pokaže vse komandy.")));
+        assert!(visible.contains(&format!("V možnosťah @ izbiraj {explore_action_label}.")));
+        assert!(visible.contains("Ne trěba dotykati dvukråtno."));
+        assert!(visible.contains("Kråtky spis komand"));
+        assert!(html.contains(&format!("Pȯlny spis: ? ili {commands_label}.")));
+        assert!(source.contains(&format!(
+            "<td><kbd>x</kbd></td> <td>{explore_description}</td>"
+        )));
+        assert!(!html.contains("Spis komand jest poniž igry."));
+        assert!(!html.contains("touch-command-bar"));
+        assert!(!html.contains("persistent command"));
+    }
+
+    #[test]
     fn options_screen_uses_the_reference_order_labels_and_values() {
         let mut game = Game::new(100);
         game.options.terse = true;
@@ -9511,49 +9567,44 @@ mod tests {
     fn help_space_pages_only_when_more_content_exists_and_escape_closes() {
         let initial_state = state(1051);
         let starting_turn = initial_state.game.turn;
-        let expected_lines: Vec<_> = HELP_ENTRIES
-            .iter()
-            .filter(|entry| entry.print)
-            .map(|entry| help_entry_text(entry.command, entry.description))
-            .collect();
+        let help = help_text();
+        let expected_lines: Vec<_> = help.lines().collect();
         assert!(expected_lines.len() > MODAL_PAGE_ROWS);
 
         let mut app = keyboard_app(initial_state);
         press_keys(&mut app, &[KeyCode::ShiftLeft, KeyCode::Slash]);
         app.update();
 
-        let first = display(app.world().resource::<State>());
-        assert_eq!(
-            display_row(&first, 0).trim_end(),
-            expected_lines[0].as_str()
-        );
-        assert_eq!(
-            display_row(&first, MODAL_PAGE_ROWS - 1).trim_end(),
-            expected_lines[MODAL_PAGE_ROWS - 1].as_str()
-        );
-        assert!(display_row(&first, MODAL_MORE_ROW).starts_with(" --Dalje--"));
+        for (page, expected_page) in expected_lines.chunks(MODAL_PAGE_ROWS).enumerate() {
+            let state = app.world().resource::<State>();
+            assert_eq!(state.modal.as_ref().unwrap().offset, page * MODAL_PAGE_ROWS);
+            assert_eq!(state.pending, Some(Pending::Help));
+            let rendered = display(state);
+            for (row, expected) in expected_page.iter().enumerate() {
+                assert_eq!(display_row(&rendered, row).trim_end(), *expected);
+            }
+            let has_next = (page + 1) * MODAL_PAGE_ROWS < expected_lines.len();
+            assert_eq!(
+                display_row(&rendered, MODAL_MORE_ROW).contains("--Dalje--"),
+                has_next
+            );
+            if has_next {
+                press_keys(&mut app, &[KeyCode::Space]);
+                app.update();
+            }
+        }
 
-        press_keys(&mut app, &[KeyCode::Space]);
-        app.update();
-
-        let state = app.world().resource::<State>();
-        assert_eq!(state.modal.as_ref().unwrap().offset, MODAL_PAGE_ROWS);
-        assert_eq!(state.pending, Some(Pending::Help));
-        let second = display(state);
-        assert_eq!(
-            display_row(&second, 0).trim_end(),
-            expected_lines[MODAL_PAGE_ROWS].as_str()
-        );
-        assert_eq!(
-            display_row(&second, expected_lines.len() - MODAL_PAGE_ROWS - 1).trim_end(),
-            expected_lines.last().unwrap().as_str()
-        );
-        assert!(!display_row(&second, MODAL_MORE_ROW).contains("--Dalje--"));
-
+        let final_offset = app
+            .world()
+            .resource::<State>()
+            .modal
+            .as_ref()
+            .unwrap()
+            .offset;
         press_keys(&mut app, &[KeyCode::Space]);
         app.update();
         let state = app.world().resource::<State>();
-        assert_eq!(state.modal.as_ref().unwrap().offset, MODAL_PAGE_ROWS);
+        assert_eq!(state.modal.as_ref().unwrap().offset, final_offset);
         assert_eq!(state.pending, Some(Pending::Help));
         assert!(state.modal.is_some());
 
@@ -10189,9 +10240,35 @@ mod tests {
             .collect();
         let full = help_text();
         let lines: Vec<_> = full.lines().collect();
+        let command_heading = format!("-- {} --", speak(HELP_COMMANDS_HEADING));
+        let command_start = lines
+            .iter()
+            .position(|line| *line == command_heading)
+            .expect("help has a command-list heading")
+            + 1;
+        let commands_label = speak(COMMANDS_LABEL);
+        let explore_entry = help_entry('x').expect("auto-explore is a printable help entry");
+        let explore_action_label = speak(
+            explore_entry
+                .action_label
+                .expect("auto-explore has a pointer label"),
+        );
 
-        assert_eq!(lines, expected);
-        assert_eq!(lines.len(), 50);
+        assert_eq!(lines[0], format!("-- {} --", speak(POINTER_HELP_HEADING)));
+        for line in POINTER_HELP_LINES {
+            assert!(full.contains(&speak(line)));
+        }
+        assert!(full.contains(&format!("{commands_label} pokaže vse komandy.")));
+        assert!(full.contains(&format!("V možnosťah @ izbiraj {explore_action_label}.")));
+        assert_eq!(lines[command_start..], expected);
+        assert_eq!(expected.len(), 50);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().count() <= DISPLAY_WIDTH)
+        );
+        assert!(full.contains(TRAVEL_ACTION_LABEL));
+        assert!(full.contains(EXPLORE_TOWARD_ACTION_LABEL));
         assert!(
             lines
                 .iter()

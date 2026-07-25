@@ -48,6 +48,40 @@ pub const ACTIONS_LABEL: &str = "⟨n:možnosť:nom:pl:U⟩";
 pub const TRAVEL_ACTION_LABEL: &str = "Idti tamo";
 pub const EXPLORE_TOWARD_ACTION_LABEL: &str = "Izslědovati tamo";
 
+/// Introductory pointer guidance rendered before the complete keyboard command
+/// list in the `?` help screen. These are templates, not command entries:
+/// gestures must not masquerade as keyboard commands in `HELP_ENTRIES`.
+pub const POINTER_HELP_HEADING: &str = "⟨n:igra:nom:U⟩ bez ⟨n:tipkovnica:gen⟩";
+pub const POINTER_HELP_LINES: &[&str] = &[
+    "Možno igrati bez ⟨n:tipkovnica:gen⟩: ⟨vim:dotykati⟩ ⟨n:ekran:acc⟩ ili ⟨vim:koristati⟩ ⟨n:myš:acc⟩.",
+    "⟨vim:dotykati:U⟩ @ ili status za ⟨n:možnosť:acc:pl⟩.",
+    "⟨vim:dotykati:U⟩ ⟨n:karta:acc⟩ za ⟨n:možnosť:acc:pl⟩ ⟨n:pozicija:gen⟩.",
+    "⟨vim:dotykati:U⟩ jedin råz za ⟨n:možnosť:acc:pl⟩, ne za idti.",
+    "⟨pp:izbrati:f:nom:U⟩ ⟨n:pozicija:nom⟩ jest ⟨pp:označiti:f⟩.",
+    "⟨n:spis:nom:U⟩ ⟨v3:pokazati⟩ ⟨a:prigodny:možnosť:acc:pl⟩ ⟨n:možnosť:acc:pl⟩ i ne ⟨v3:odkryvati⟩ ⟨n:tajna:acc:pl⟩.",
+    "⟨vim:izbirati:U⟩ ⟨n:možnosť:acc⟩; ⟨vim:vlåčiti⟩ vně i ⟨vim:pustiti⟩: ⟨n:možnosť:nom⟩ ne jest ⟨pp:izbrati:f⟩.",
+    "⟨vim:dotykati:U⟩ ⟨pp:pokazati:f:acc⟩ ⟨n:knopka:acc⟩ za ⟨n:prědmet:acc⟩ ili ⟨n:směr:acc⟩.",
+    "⟨vim:dotykati:U⟩ ⟨pp:pokazati:f:acc⟩ ⟨n:knopka:acc⟩ za ⟨n:potvŕđeńje:acc⟩ ili ⟨n:nastavjeńje:acc⟩.",
+    "⟨vim:dotykati:U⟩ ← za nazad; Dalje → za ⟨a:slědujųći:strånica:acc⟩ ⟨n:strånica:acc⟩.",
+    "⟨vim:dotykati:U⟩ vně, da ⟨v2:zatvoriti⟩ ⟨n:spis:acc⟩; Escape: ⟨v2:vråtiti⟩ sę ili ⟨v2:zatvoriti⟩ ⟨n:spis:acc⟩.",
+    "⟨n:komanda:nom:pl:U⟩… ⟨v3:pokazati⟩ ⟨veś:acc:f:pl⟩ ⟨n:komanda:acc:pl⟩.",
+    "Kȯgda igra ⟨v3:prositi⟩ ⟨n:směr:acc⟩, ⟨vim:dotykati⟩ ⟨n:karta:acc⟩.",
+    "Idti tamo: ⟨v2:idti⟩ do ⟨a:znany:pozicija:gen⟩ ⟨n:pozicija:gen⟩.",
+    "Izslědovati tamo: ⟨v2:idti⟩ k ⟨a:neznajemy:pozicija:dat⟩ ⟨n:pozicija:dat⟩.",
+    "Igra ⟨v3:idti⟩ toliko blizko k ⟨a:neznajemy:pozicija:dat⟩ ⟨n:pozicija:dat⟩, koliko možno.",
+    "V ⟨n:možnosť:loc:pl⟩ @ ⟨vim:izbirati⟩ izslědovati.",
+    "x: ⟨v2:izslědovati⟩ avtomatično.",
+    "S ⟨n:myš:ins⟩ ⟨vim:dotykati⟩ ⟨n:karta:acc⟩ dvukråtno za idti ili izslědovati.",
+    "Bez ⟨n:myš:gen⟩ ⟨vim:izbirati⟩ Idti tamo ili Izslědovati tamo.",
+    "Ne trěba dotykati dvukråtno.",
+    "Avtomatično ⟨v2:idti⟩ jedino po ⟨a:znany:karta:loc⟩ ⟨a:bezopasny:karta:loc⟩ ⟨n:karta:loc⟩.",
+    "⟨v2:izběgati:U⟩ ⟨a:znany:pasť:acc:pl⟩ ⟨n:pasť:acc:pl⟩.",
+    "⟨v2:prěstavati:U⟩ pri ⟨a:novy:komanda:loc⟩ ⟨n:komanda:loc⟩, ⟨n:opasnosť:loc⟩, ⟨n:odkryťje:loc⟩ ili ⟨n:sȯobčeńje:loc⟩.",
+    "⟨v2:prěstavati:U⟩ takože pri ⟨n:škoda:loc⟩ ili ⟨a:novy:stųpenj:loc⟩ ⟨n:stųpenj:loc⟩.",
+    "⟨v2:prěstavati:U⟩ takože, kȯgda igra ⟨v3:čekati⟩ ⟨n:izbor:acc⟩ ili ne može idti dalje.",
+];
+pub const HELP_COMMANDS_HEADING: &str = "⟨n:komanda:nom:pl:U⟩";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HelpEntry {
     pub command: char,
