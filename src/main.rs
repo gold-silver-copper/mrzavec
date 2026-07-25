@@ -1115,12 +1115,23 @@ fn game_app(game: Game, wizard_prompt: bool) -> App {
             count_prefix: String::new(),
             counted_command: None,
         })
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(game_window()),
-            ..default()
-        }))
+        .add_plugins(DefaultPlugins.set(game_window_plugin()))
         .add_systems(Startup, setup);
     app
+}
+
+fn game_window_plugin() -> WindowPlugin {
+    let plugin = WindowPlugin {
+        primary_window: Some(game_window()),
+        ..default()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let plugin = WindowPlugin {
+        exit_condition: bevy::window::ExitCondition::DontExit,
+        close_when_requested: false,
+        ..plugin
+    };
+    plugin
 }
 
 fn game_window() -> Window {
@@ -1161,6 +1172,23 @@ fn apply_termination_signal(game: &mut Game, signal_quit: bool) -> std::io::Resu
     }
 }
 
+const APPLICATION_EXIT_ENABLED: bool = !cfg!(target_arch = "wasm32");
+
+fn request_application_exit_with_policy(
+    app_exit: &mut MessageWriter<AppExit>,
+    exit_enabled: bool,
+) -> bool {
+    if !exit_enabled {
+        return false;
+    }
+    app_exit.write(AppExit::Success);
+    true
+}
+
+fn request_application_exit(app_exit: &mut MessageWriter<AppExit>) -> bool {
+    request_application_exit_with_policy(app_exit, APPLICATION_EXIT_ENABLED)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn handle_termination_signal(
     mut state: ResMut<State>,
@@ -1173,7 +1201,7 @@ fn handle_termination_signal(
     if let Err(error) = apply_termination_signal(&mut state.game, signal.signal_quit) {
         eprintln!("Avtomatično shrånjeńje ne udalo sę: {error}");
     }
-    app_exit.write(AppExit::Success);
+    request_application_exit(&mut app_exit);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3613,7 +3641,7 @@ fn keyboard(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, input: KeyboardSta
     }
     if state.game.end != mrzavec::game::EndState::Playing && state.score_recorded && escape_pressed
     {
-        app_exit.write(AppExit::Success);
+        request_application_exit(&mut app_exit);
         return;
     }
     if matches!(
@@ -3700,7 +3728,7 @@ fn keyboard(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, input: KeyboardSta
                 let seed = fresh_restart_seed(state.game.dungeon_number);
                 restart_after_death(&mut state, seed);
             } else if state.game.end != mrzavec::game::EndState::Playing {
-                app_exit.write(AppExit::Success);
+                request_application_exit(&mut app_exit);
             } else {
                 state.modal = None;
                 state.pending = None;
@@ -3724,7 +3752,7 @@ fn keyboard(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, input: KeyboardSta
     }
     if escape_pressed {
         if state.game.end != mrzavec::game::EndState::Playing {
-            app_exit.write(AppExit::Success);
+            request_application_exit(&mut app_exit);
             return;
         }
         if matches!(
@@ -3887,7 +3915,7 @@ fn keyboard(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, input: KeyboardSta
                             "Fajl uže jest.  ⟨v2:hotěti:U⟩ li prěpisati jego?",
                         ));
                     } else {
-                        save_and_exit(&mut state, &mut app_exit);
+                        save_and_maybe_exit(&mut state, &mut app_exit);
                     }
                     return;
                 }
@@ -4047,7 +4075,7 @@ fn keyboard(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, input: KeyboardSta
         if matches!(pending, Pending::SaveConfirm | Pending::SaveOverwrite) {
             match (pending, ch.to_ascii_lowercase()) {
                 (Pending::SaveConfirm, 'y') | (Pending::SaveOverwrite, 'y') => {
-                    save_and_exit(&mut state, &mut app_exit);
+                    save_and_maybe_exit(&mut state, &mut app_exit);
                 }
                 (Pending::SaveConfirm, 'n') => {
                     state.input_buffer.clear();
@@ -4954,14 +4982,30 @@ fn persist_game(game: &Game) -> Result<String, String> {
     Ok(format!("slot {}", game.options.save_file))
 }
 
-fn save_and_exit(state: &mut State, app_exit: &mut MessageWriter<AppExit>) {
+fn finish_successful_save_with_policy(
+    state: &mut State,
+    app_exit: &mut MessageWriter<AppExit>,
+    destination: &str,
+    exit_enabled: bool,
+) {
+    state
+        .game
+        .message(format!("igra ⟨pp:shråniti:f⟩: {destination}"));
+    if !request_application_exit_with_policy(app_exit, exit_enabled) {
+        state.pending = None;
+        state.modal = None;
+        state.input_buffer.clear();
+    }
+}
+
+fn save_and_maybe_exit(state: &mut State, app_exit: &mut MessageWriter<AppExit>) {
     match persist_game(&state.game) {
-        Ok(destination) => {
-            state
-                .game
-                .message(format!("igra ⟨pp:shråniti:f⟩: {destination}"));
-            app_exit.write(AppExit::Success);
-        }
+        Ok(destination) => finish_successful_save_with_policy(
+            state,
+            app_exit,
+            &destination,
+            APPLICATION_EXIT_ENABLED,
+        ),
         Err(error) => {
             state
                 .game
@@ -6359,6 +6403,17 @@ mod tests {
     #[derive(Resource, Default)]
     struct LayoutChangeSamples(Vec<(bool, bool)>);
 
+    #[derive(Resource)]
+    struct TestExitPolicy(bool);
+
+    fn finish_test_save(
+        mut state: ResMut<State>,
+        policy: Res<TestExitPolicy>,
+        mut app_exit: MessageWriter<AppExit>,
+    ) {
+        finish_successful_save_with_policy(&mut state, &mut app_exit, "slot test", policy.0);
+    }
+
     fn display_row(buffer: &[char], row: usize) -> String {
         buffer[row * DISPLAY_WIDTH..(row + 1) * DISPLAY_WIDTH]
             .iter()
@@ -6634,6 +6689,77 @@ mod tests {
             settings.unfocused_mode,
             UpdateMode::reactive_low_power(MOVEMENT_REPEAT_INTERVAL)
         );
+    }
+
+    #[test]
+    fn window_and_application_exit_policies_match_the_target() {
+        let plugin = game_window_plugin();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            const { assert!(APPLICATION_EXIT_ENABLED) };
+            assert!(matches!(
+                plugin.exit_condition,
+                bevy::window::ExitCondition::OnAllClosed
+            ));
+            assert!(plugin.close_when_requested);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            const { assert!(!APPLICATION_EXIT_ENABLED) };
+            assert!(matches!(
+                plugin.exit_condition,
+                bevy::window::ExitCondition::DontExit
+            ));
+            assert!(!plugin.close_when_requested);
+        }
+    }
+
+    #[test]
+    fn disabled_exit_policy_keeps_a_successfully_saved_game_running() {
+        let mut initial = state(90_065);
+        initial.pending = Some(Pending::SaveConfirm);
+        initial.modal = Some(Modal::inline_prompt("save?"));
+        initial.input_buffer = "old".into();
+        let mut app = App::new();
+        app.insert_resource(initial);
+        app.insert_resource(TestExitPolicy(false));
+        app.add_message::<AppExit>();
+        app.add_systems(Update, finish_test_save);
+
+        app.update();
+
+        let state = app.world().resource::<State>();
+        assert!(state.pending.is_none());
+        assert!(state.modal.is_none());
+        assert!(state.input_buffer.is_empty());
+        assert!(
+            state
+                .game
+                .messages
+                .last()
+                .is_some_and(|message| message.contains("slot test"))
+        );
+        assert!(app.world().resource::<Messages<AppExit>>().is_empty());
+    }
+
+    #[test]
+    fn enabled_exit_policy_preserves_native_save_and_exit_behavior() {
+        let mut initial = state(90_066);
+        initial.pending = Some(Pending::SaveConfirm);
+        initial.modal = Some(Modal::inline_prompt("save?"));
+        let mut app = App::new();
+        app.insert_resource(initial);
+        app.insert_resource(TestExitPolicy(true));
+        app.add_message::<AppExit>();
+        app.add_systems(Update, finish_test_save);
+
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<State>().pending,
+            Some(Pending::SaveConfirm)
+        );
+        assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
     }
 
     #[test]
@@ -9973,7 +10099,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_on_completed_death_screen_still_exits() {
+    fn escape_on_completed_death_screen_obeys_exit_policy() {
         let mut initial = state(106_301);
         initial.game.end = mrzavec::game::EndState::Dead;
         initial.modal = Some(Modal::full_screen("tombstone"));
@@ -9987,7 +10113,11 @@ mod tests {
             app.world().resource::<State>().game.end,
             mrzavec::game::EndState::Dead
         );
-        assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
+        assert!(app.world().resource::<State>().modal.is_some());
+        assert_eq!(
+            app.world().resource::<Messages<AppExit>>().len(),
+            usize::from(APPLICATION_EXIT_ENABLED)
+        );
     }
 
     #[test]
