@@ -23,6 +23,21 @@ All notable changes since the public launch of Mrzavec. Times are PDT.
   player when automatic movement would carry them off screen, and returns to fit
   on a new level or a change of arrangement.
 
+### Removed
+
+- **Secret doors and hidden corridors are gone from the game.** Nothing is ever
+  hidden inside a wall at any depth, so there is no longer any reason to stand
+  in a corridor pressing `s`. The two depth-scaled secrecy rolls, the four
+  hidden `Terrain` variants, and the `F_REAL`-equivalent state are all deleted.
+- `s` still searches, but only for adjacent hidden traps — its help entry is now
+  `iskati pasti`. Traps themselves are unchanged: still hidden until found or
+  stepped on.
+
+This is a deliberate divergence from Rogue 5.4.5, recorded in
+`FEATURE_PARITY.md`. Removing the secrecy rolls shifts the generation RNG
+stream, so a given seed now produces a different — equally valid — dungeon;
+`save_version` moves 13 → 14, which retires saves from older builds.
+
 ### Changed
 
 - The map is now its own grid layered over the text grid, so zoom scales the

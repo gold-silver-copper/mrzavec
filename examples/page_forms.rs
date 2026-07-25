@@ -19,7 +19,7 @@ fn main() {
 
     println!("== help renderings (verbatim HELP_ENTRIES templates) ==");
     for (key, template) in [
-        ("s", "iskati pasť/⟨a:tajny:dvėri:nom:pl⟩ ⟨n:dvėri:nom:pl⟩"),
+        ("s", "iskati ⟨n:pasť:acc:pl⟩"),
         ("i", "pokazati ⟨n:torba:acc⟩"),
         ("e", "jesti ⟨n:jeda:acc⟩"),
         ("W", "nositi ⟨n:brȯnja:acc⟩"),

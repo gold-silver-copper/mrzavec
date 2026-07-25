@@ -15,9 +15,13 @@ The C source in `../rogue5.4` is the behavioral authority.
 | `save.c`, `state.c` | `save` and serializable core types |
 | `io.c`, `mach_dep.c`, `mdport.c` | Bevy application, launcher, signals, messages, and glyph rendering in `main.rs` |
 
-The map uses explicit terrain enums instead of character-plus-bit-mask cells;
-horizontal and vertical secret-door variants retain the wall glyph that the C
-cell stored while its `F_REAL` bit was clear.
+The map uses explicit terrain enums instead of character-plus-bit-mask cells.
+The C `F_REAL` bit, and with it every hidden-terrain variant, is gone: mrzavec
+never generates a secret door or a secret corridor, so a wall is always a wall
+and there is nothing to search one for. This is a deliberate gameplay
+divergence from Rogue 5.4.5, not a porting gap. Removing the two depth-scaled
+secrecy rolls also shifts the generation RNG stream, so a given seed produces a
+different (equally valid) dungeon than it did before; `save_version` is 14.
 Stable IDs replace C list-node pointer identity for equipment. The RNG is a
 fixed, serializable xorshift64* stream; this intentionally makes seeded Rust
 games portable rather than reproducing a platform libc random stream.

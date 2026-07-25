@@ -157,8 +157,8 @@ known and safely reachable, travel finishes there, otherwise it stops on the
 closest reachable known-safe tile. Exploration stops for input, visible
 monsters or newly discovered objects, stairs, or traps, messages, damage,
 blocking or displacement, unsafe player conditions, level changes, and game
-end. Unseen terrain, hidden traps, invisible monsters, and secret passages do
-not influence route selection.
+end. Unseen terrain, hidden traps, and invisible monsters do not influence route
+selection.
 Exact travel and both exploration modes share one automatic-movement cadence.
 Only active automation requests the roughly 60 Hz reactive wakeup; after it
 stops, the game returns to its normal 100 ms reactive wait without continuous

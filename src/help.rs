@@ -259,7 +259,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     ),
     HelpEntry::action(
         's',
-        "\tiskati pasť/⟨a:tajny:dvėri:acc:pl⟩ ⟨n:dvėri:acc:pl⟩",
+        "\tiskati ⟨n:pasť:acc:pl⟩",
         Explore,
         "iskati",
         20,

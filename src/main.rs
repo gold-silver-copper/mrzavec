@@ -6110,8 +6110,6 @@ fn resolve_wizard_which(state: &mut State, kind: ItemKind, which: u8) {
     }
 }
 fn wizard_map_text(game: &Game) -> String {
-    use mrzavec::map::Terrain;
-
     let mut rows = vec![vec![' '; DISPLAY_WIDTH]; 23];
     for (x, ch) in " --Dalje--".chars().enumerate() {
         rows[0][x] = ch;
@@ -6123,13 +6121,7 @@ fn wizard_map_text(game: &Game) -> String {
         let glyph = if cell.trap.is_some() {
             '^'
         } else {
-            match cell.terrain {
-                Terrain::SecretDoor
-                | Terrain::SecretDoorHorizontal
-                | Terrain::SecretDoorVertical => '+',
-                Terrain::SecretPassage => '#',
-                terrain => terrain.glyph(),
-            }
+            cell.terrain.glyph()
         };
         rows[pos.y as usize][pos.x as usize] = glyph;
     }
@@ -9672,7 +9664,8 @@ mod tests {
             .find_map(|(pos, cell)| (!cell.seen).then_some(pos))
             .expect("generated dungeon has unseen tiles");
         let before = tile_actions(&state, target, state.game.glyph_at(target));
-        state.game.dungeon.map.get_mut(target).unwrap().terrain = mrzavec::map::Terrain::SecretDoor;
+        state.game.dungeon.map.get_mut(target).unwrap().terrain =
+            mrzavec::map::Terrain::WallVertical;
         let mut monster = mrzavec::monster::create(
             state.game.next_id,
             0,
@@ -12369,13 +12362,13 @@ mod tests {
     }
 
     #[test]
-    fn wizard_map_view_reveals_without_mutating_secret_features() {
+    fn wizard_map_view_reveals_without_mutating_the_dungeon() {
         let mut game = Game::new(189);
         let door = Pos::new(37, 12);
         let passage = Pos::new(38, 12);
         let trap = Pos::new(39, 12);
-        game.dungeon.map.get_mut(door).unwrap().terrain = mrzavec::map::Terrain::SecretDoor;
-        game.dungeon.map.get_mut(passage).unwrap().terrain = mrzavec::map::Terrain::SecretPassage;
+        game.dungeon.map.get_mut(door).unwrap().terrain = mrzavec::map::Terrain::Door;
+        game.dungeon.map.get_mut(passage).unwrap().terrain = mrzavec::map::Terrain::Passage;
         game.dungeon.map.get_mut(trap).unwrap().trap = Some(mrzavec::map::Trap::Bear);
         let before = game.dungeon.clone();
 
