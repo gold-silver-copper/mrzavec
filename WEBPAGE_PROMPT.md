@@ -1,7 +1,7 @@
 # Task: Add an Interslavic "about Rogue" and "how to play" section to the game page
 
 You are working in `/Users/kisaczka/Desktop/code/rogue-rs/mrzavec`. The game is
-deployed to https://grift.rs/mrzavec/ from `web/index.html` on every merge to
+deployed to https://mogy.la/mrzavec/ from `web/index.html` on every merge to
 `main`. Your job is to extend that page — below the canvas — with two prose
 sections, **written entirely in Interslavic** (standard flavored Latin
 orthography: `ě ę ų å ȯ č š ž ć đ ń ľ ŕ ť ď ś ź`):
