@@ -365,7 +365,7 @@
     <script type="module">
       // __BUILD__ is replaced with the commit SHA at deploy time so a
       // cached copy of one file can never pair with a newer copy of the
-      // other (grift.rs caches these for 4 hours).
+      // other (GitHub Pages lets browsers keep these for ten minutes).
       const build = "__BUILD__";
       const { default: init } = await import(`./pkg/mrzavec.js?v=${build}`);
 
